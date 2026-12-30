@@ -31,7 +31,7 @@ battery() {
 countdown_text() {
   local -i s=$(( deadline - EPOCHSECONDS )); (( s < 0 )) && s=0
   # The changing number ends its line, so its width never moves other text.
-  print -r -- "This Mac shuts down at $(strftime %H:%M:%S $deadline) unless power returns.<br>Time left: **$(( s / 60 )):${(l:2::0:)$(( s % 60 ))}**<br>$(battery)"
+  print -r -- "This Mac shuts down in **$(( s / 60 )):${(l:2::0:)$(( s % 60 ))}**<br>at $(strftime %H:%M:%S $deadline), unless power returns.<br>$(battery)"
 }
 countdown() {
   show bolt.slash.fill red "Power cut: save your work" "$(countdown_text)" --timer $left --button1text Hide
