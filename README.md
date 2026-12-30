@@ -1,0 +1,85 @@
+# macOS NUT Shutdown
+
+A power-cut warning and optional automatic shutdown for Apple silicon Macs connected to a [Network UPS Tools](https://networkupstools.org/) server. The UPS can be plugged into another computer. The Mac only needs a network connection to that server.
+
+**Beta · Starts in log-only mode.** Try a simulated outage without a UPS or administrator access. Real shutdowns require a desktop Mac and explicit confirmation.
+
+<img src="docs/demo.gif" width="720" alt="Illustrated preview of a test countdown followed by cancellation when mains power returns">
+
+Illustrated preview of the [battery warning](docs/on-battery.png) and [power restored notice](docs/power-restored.png). The actual windows use [swiftDialog](https://github.com/swiftDialog/swiftDialog).
+
+## Try a simulated outage
+
+On an Apple silicon Mac with Homebrew, run these commands as your normal user.
+
+```sh
+git clone https://github.com/lukdz/macos-nut-shutdown.git
+cd macos-nut-shutdown
+brew install nut
+./test/outages
+```
+
+Look for three passes in about a minute. The preflight check distinguishes mains from battery power. Power returns during the first countdown. In the second, NUT reaches the deadline and writes a log entry. The test uses a dummy UPS on localhost, a temporary configuration and a log-only command. It never needs the installed service.
+
+To see the warning windows too, put [swiftDialog 3.1.1](https://github.com/swiftDialog/swiftDialog/releases/tag/v3.1.1) in `~/Applications/Dialog.app` and run `./test/rehearse demo`. The two-minute demo shows the countdown, reminders and cancellation. If the app is elsewhere, set `DIALOG` to the full path of its `Contents/MacOS/dialogcli` executable.
+
+## Connect a real UPS
+
+You need an existing NUT server with a dedicated `upsmon secondary` account. Use a trusted network. Keep the server and network equipment on battery power too. This client only shuts down the local Mac. It does not switch off the UPS.
+
+1. Install the Xcode Command Line Tools and NUT. The installer prefers MacPorts under `/opt/local` (`sudo port install nut`) and otherwise uses Homebrew under `/opt/homebrew`. Leave the package manager's NUT service stopped.
+2. Replace `office@ups.example.net` below with the UPS name and server hostname or IPv4 address. A port is optional, as in `office@ups.example.net:3493`. Run the check from the cloned directory with mains connected.
+
+   ```sh
+   ./setup check office@ups.example.net
+   ```
+
+3. Look for `OL` (online) and `Ready.` Review the [installer](setup) before granting administrator access. Install with a 180-second example countdown and enter the NUT credentials when prompted. Both fields accept letters, digits, hyphens and underscores.
+
+   ```sh
+   sudo ./setup install office@ups.example.net 180
+   ./setup status
+   ```
+
+   Sleep settings stay unchanged by default. A sleeping Mac may miss the outage. To disable automatic system sleep on AC power, append `--keep-awake` to the install command on a desktop. The display can still sleep.
+
+4. Verify `LOG-ONLY`, the server address, a running worker, the window service and `OL`. Check the **secondary login in the server log** too. A successful status query alone does not prove that the monitor authenticated.
+5. On stable mains, test the installed log-only action. This skips the countdown. NUT may broadcast a shutdown message to terminals. Look for `PASSED`, a restarted monitor and a fresh server login.
+
+   ```sh
+   sudo ./setup test-log
+   ./setup status
+   ```
+
+   The test refuses armed mode. Restart the Mac at a convenient time and repeat the status and login checks before relying on startup. FileVault may require an unlock first.
+
+## Enable automatic shutdown
+
+**Unsaved work can be lost.** Only arm an awake desktop after verifying the connection, restart behavior and available battery runtime under load. Allow time for polling, the countdown, NUT's five-second final delay and macOS shutdown. The example countdown is not a runtime recommendation. Laptops stay log-only.
+
+On stable mains, use `sudo ./setup countdown 90` to change the timer if needed (5–1800 seconds). Then run each command separately.
+
+```sh
+sudo ./setup arm
+sudo ./setup status
+```
+
+Check the displayed server and timer before typing `SHUT DOWN`. Confirm that status shows `ARMED`. To turn automatic shutdown off again, run **`sudo ./setup log-only`** and confirm `LOG-ONLY` with `sudo ./setup status`.
+
+| Event | What happens when armed |
+| --- | --- |
+| Battery power detected | A countdown starts. Hiding the warning leaves the timer running. |
+| Mains returns before commitment | The timer is cancelled. The deadline handler also checks for mains before acting. |
+| No online reading at the deadline | The monitor commits to shutdown, even if the server is unreachable. Recovery during the final delay cannot cancel it. |
+| Low battery, forced shutdown or lost contact while on battery | NUT can shut down early. Do not rely on the whole countdown. |
+| Lost contact while last on mains | A notice appears after a minute. Check the server and network. |
+
+The monitor runs independently of the logged-in user. A restart during an outage can start a fresh countdown. Avoid restarting or reconfiguring it on battery.
+
+## Maintenance and test coverage
+
+See [installation details, troubleshooting and tests](docs/maintenance.md). To remove the client on stable mains, run `sudo ./setup uninstall` from this checkout. This removes its logs and credentials too. It leaves the original packages installed.
+
+The beta has simulator coverage and builds on a log-only trial that detected and cancelled a real outage. **Actual automatic power-off, sleep/wake and removal after a full live install remain unverified.** Keep independent protection in place while evaluating it.
+
+[MIT license](LICENSE) · NUT and swiftDialog are separate dependencies under their own licenses.

@@ -1,0 +1,500 @@
+#!/bin/zsh -f
+# macOS NUT Shutdown · see README.md
+#   ./setup check name@host[:port]
+#   sudo ./setup install name@host[:port] [seconds] [--keep-awake]
+#   ./setup status                   show the active mode and UPS status
+#   sudo ./setup test-log            verify the log-only action (never armed)
+#   sudo ./setup countdown <seconds> change the countdown
+#   sudo ./setup arm                 enable real shutdowns on a desktop
+#   sudo ./setup log-only            disable real shutdowns
+#   sudo ./setup uninstall           remove the client
+#
+# Rules: an unclear answer stops the script. Only things this script provably created are
+# changed or removed. Success is reported only after checking the result.
+set -u; umask 022; setopt extended_glob
+# As root, use only macOS tools: no personal shell files (-f above), no package-manager directories on PATH.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+here=${0:A:h}
+top=; account=_upsclient; ups=; stage=${UPS_STAGE:-}; dmg=; parent_user=root
+armed_command="/sbin/shutdown -h now"
+if [[ -n $stage ]]; then # tests as a normal user: a private folder and stand-ins for every privileged tool
+  (( EUID )) || { print -u2 "STOP: UPS_STAGE is only for tests without sudo."; exit 1 }
+  top=$stage; account=${UPS_ACCOUNT:-$account}; dmg=${UPS_DIALOG_DMG:-}; parent_user=$(id -un)
+  for t in dscl launchctl pmset pgrep pkill chown ioreg; do [[ -x $top/stubs/$t ]] || { print -u2 "STOP: no stand-in for $t."; exit 1 }; done
+  PATH=$top/stubs:$PATH; armed_command=$top/pretend-shutdown # never the real one in a test
+fi
+# Only an unprivileged rehearsal can substitute a staged MacPorts package.
+nut_src=/opt/local
+[[ -n $stage && -d $top/opt/local ]] && nut_src=$top/opt/local
+if [[ -x $nut_src/bin/upsc ]]; then
+  provider=MacPorts
+  nut_libs=($nut_src/lib/libupsclient.7.dylib $nut_src/libexec/openssl3/lib/lib{ssl,crypto}.3.dylib $nut_src/lib/libz.1.dylib)
+else
+  provider=Homebrew
+  nut_src=/opt/homebrew/opt/nut
+  nut_libs=($nut_src/lib/libupsclient.7.dylib /opt/homebrew/opt/openssl@4/lib/lib{ssl,crypto}.4.dylib)
+fi
+base=$top/Library/UPSClient
+daemon=$top/Library/LaunchDaemons/local.ups-client.plist; agent=$top/Library/LaunchAgents/local.ups-window.plist
+label=system/local.ups-client; real_name="macOS NUT Shutdown"
+dialog_url=https://github.com/swiftDialog/swiftDialog/releases/download/v3.1.1/swiftDialog-3.1.1-5000.dmg
+dialog_sha=ace4b56ef3d7faefa260e1f95194499a20d7066cad3a57d4f8a7013558f36760; dialog_team=PWA5E9TQ59
+contents=(nut Dialog.app etc log pid state tmp upsmon-service ups-event ups-window log-only)
+typeset -i installing=0 made_base=0 made_user=0 made_group=0 made_daemon=0 made_agent=0 made_sleep=0 started=0
+uid= gid= user_guid= group_guid= mode=
+
+say() { print -r -- "$*" }
+problem() { print -r -- "PROBLEM: $*" }
+die() { # only call from the main shell, never inside $( )
+  print -ru2 -- "STOP: $*"
+  if (( installing )); then
+    installing=0; say "Undoing this installation..."
+    if teardown; then say "Undone. Nothing was left behind."; else problem "some parts are still there, see above. Try: sudo ./setup uninstall"; fi
+  fi
+  exit 1
+}
+trap 'die "interrupted."' INT TERM HUP
+need_root() { [[ -n $stage || $EUID -eq 0 ]] || die "run this with sudo." }
+installed() { [[ -d $base && ! -L $base && -f $base/etc/account ]] || die "not installed, or not completely." }
+# Only accept literal tokens safe in both the NUT template and client.conf.
+endpoint() {
+  local pattern='^[A-Za-z0-9_][A-Za-z0-9_.-]*@[A-Za-z0-9][A-Za-z0-9.-]*(:[1-9][0-9]{0,4})?$'
+  [[ $1 =~ $pattern && ${#1} -le 320 ]] || die "expected UPS name@host or name@host:port."
+  [[ $1 != *:* || ${1##*:} -le 65535 ]] || die "invalid port."
+  ups=$1
+}
+load_endpoint() {
+  local value
+  value=$(sed -n 's/^UPS=//p' "$base/etc/client.conf") || die "cannot read UPS address."
+  endpoint "$value"
+}
+valid_seconds() { [[ $1 == <5-1800> && $1 != 0* ]] || die "the countdown must be 5 to 1800 seconds." }
+laptop() { # an unclear answer counts as a laptop
+  local out; out=$(ioreg -rc AppleSmartBattery 2>/dev/null) || return 0
+  [[ -z $out || $out == *'"BatteryInstalled" = No'* ]] && return 1; return 0
+}
+put() { # file mode text
+  ( umask 077; print -r -- "$3" > "$1" ) && chmod $2 "$1" && [[ "$(<$1)" == "$3" ]] || die "could not write $1"
+}
+
+# --- service account -------------------------------------------------------------------
+record() { # Users|Groups: REPLY becomes present, absent or error
+  local out rc; out=$(dscl . -read /$1/$account RecordName 2>&1); rc=$?
+  if (( rc == 0 )) && [[ $out == RecordName:* ]]; then REPLY=present
+  elif (( rc == 56 )) && [[ $out == *eDSRecordNotFound* ]]; then REPLY=absent
+  else REPLY=error; fi
+}
+attribute() { # Users|Groups key: prints the value, fails if it is missing
+  local out; out=$(dscl . -read /$1/$account $2 2>/dev/null) || return 1
+  # On macOS, dscl can qualify IsHidden as a native directory attribute.
+  if [[ $2 == IsHidden ]]; then out=${out#dsAttrTypeNative:}; fi
+  [[ $out == "$2:"* ]] || return 1
+  print -r -- "${${out#$2:}##[[:space:]]##}"
+}
+id_list() { # Users|Groups: sets REPLY to "name id" lines; fails unless the list is complete and readable
+  local key=UniqueID known="root 0"; [[ $1 == Groups ]] && key=PrimaryGroupID known="wheel 0"
+  REPLY=$(dscl /Search -list /$1 $key 2>/dev/null) || return 1
+  REPLY=$(print -r -- "$REPLY" | awk 'NF != 2 || $2 !~ /^-?[0-9]+$/ { bad = 1 } { print $1, $2 } END { exit bad }') || return 1
+  print -r -- "$REPLY" | grep -qxF "$known"
+}
+owners() { print -r -- "$1" | awk -v id=$2 '$2 == id { print $1 }' } # list id
+account_matches() { # Users|Groups: check the saved identity and all login restrictions
+  local k=$1 v actual; local -A want
+  if [[ $k == Users ]]; then want=(GeneratedUID "$user_guid" UniqueID "$uid" PrimaryGroupID "$gid" UserShell /usr/bin/false NFSHomeDirectory /var/empty IsHidden 1)
+  else want=(GeneratedUID "$group_guid" PrimaryGroupID "$gid"); fi
+  want[RealName]=$real_name; want[RecordName]=$account; want[Password]='*'
+  for v in ${(k)want}; do
+    actual=$(attribute $k $v) || { problem "$account in $k has an unreadable $v."; return 1 }
+    # After an OS update the existing user's display name may equal its
+    # short name. Only this label varies. Both GUIDs and IDs remain required.
+    if (( ! installing )) && [[ $k == Users && $v == RealName && $actual == "$account" ]]; then continue; fi
+    [[ -n $want[$v] && $actual == "$want[$v]" ]] || { problem "$account in $k has an unexpected $v."; return 1 }
+  done
+  id_list $k || { problem "the list of $k could not be read."; return 1 }
+  v=$uid; [[ $k == Groups ]] && v=$gid
+  [[ "$(owners "$REPLY" $v)" == "$account" ]] || { problem "ID $v is not used by $account alone in $k."; return 1 }
+}
+account_create() {
+  local users groups id key value k
+  id_list Users && users=$REPLY || die "the list of users could not be read."
+  id_list Groups && groups=$REPLY || die "the list of groups could not be read."
+  for id in {450..499} none; do [[ -z "$(owners "$users" $id)$(owners "$groups" $id)" ]] && break; done
+  [[ $id == none ]] && die "no free ID for the service account."
+  pgrep -U $id >/dev/null; (( $? == 1 )) || die "a process already uses ID $id, or that could not be checked."
+  uid=$id gid=$id
+  # Remember each record as ours right after creating it; its GeneratedUID identifies it from then on.
+  record Groups; [[ $REPLY == absent ]] || die "the group $account appeared or could not be checked."
+  dscl . -create /Groups/$account || { record Groups; [[ $REPLY == absent ]] || problem "check the group $account by hand, it may be incomplete."; die "the service group could not be created." }
+  made_group=1; group_guid=$(attribute Groups GeneratedUID) || die "the new group has no identity."
+  record Users; [[ $REPLY == absent ]] || die "the user $account appeared or could not be checked."
+  dscl . -create /Users/$account || { record Users; [[ $REPLY == absent ]] || problem "check the user $account by hand, it may be incomplete."; die "the service account could not be created." }
+  made_user=1; user_guid=$(attribute Users GeneratedUID) || die "the new account has no identity."
+  put $base/etc/account 644 "uid=$uid
+gid=$gid
+user_guid=$user_guid
+group_guid=$group_guid"
+  for key value in RealName "$real_name" Password '*' PrimaryGroupID $gid; do dscl . -create /Groups/$account $key "$value" || die "the service group could not be completed."; done
+  for key value in RealName "$real_name" Password '*' UserShell /usr/bin/false NFSHomeDirectory /var/empty IsHidden 1 PrimaryGroupID $gid UniqueID $uid; do
+    dscl . -create /Users/$account $key "$value" || die "the service account could not be completed."
+  done
+  for k in Groups Users; do account_matches $k || die "the service account is not as expected."; done
+  say "Created the service account $account (ID $uid). It cannot log in."
+}
+account_load() { # the identity recorded at installation, in a file only root can change
+  local text guid='[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}'; text=$(<$base/etc/account) || return 1
+  [[ $text =~ "^uid=(4[5-9][0-9])
+gid=(4[5-9][0-9])
+user_guid=($guid)
+group_guid=($guid)\$" ]] || return 1
+  uid=$match[1] gid=$match[2] user_guid=$match[3] group_guid=$match[5]
+}
+account_idle() { # ends processes of the verified account; fails unless none are left
+  local i
+  account_matches Users || return 1
+  for i in {1..12}; do
+    pgrep -U $uid >/dev/null; case $? in 1) pgrep -u $uid >/dev/null; (( $? == 1 )) && return 0 ;; 0) ;; *) problem "processes of $account could not be checked."; return 1 ;; esac
+    if (( i < 7 )); then pkill -TERM -U $uid; else pkill -KILL -U $uid; fi; sleep .5
+  done
+  problem "processes of $account are still running."; return 1
+}
+record_delete() { # Users|Groups guid
+  record $1; case $REPLY in absent) return 0 ;; error) problem "$account could not be looked up in $1."; return 1 ;; esac
+  # During an undo the record may be unfinished, but it was absent before and created moments ago.
+  [[ -n $2 && "$(attribute $1 GeneratedUID)" == "$2" ]] || { problem "$account in $1 is not the one this script created. It was left alone."; return 1 }
+  dscl . -delete /$1/$account; record $1; [[ $REPLY == absent ]] || { problem "$account could not be removed from $1."; return 1 }
+}
+
+# --- services --------------------------------------------------------------------------
+loaded() { # launchd target: REPLY becomes present, absent or error
+  launchctl print $1 >/dev/null 2>&1; case $? in 0) REPLY=present ;; 112|113) REPLY=absent ;; *) REPLY=error ;; esac
+}
+unload() { # launchd target
+  local i; loaded $1; [[ $REPLY == absent ]] && return 0
+  [[ $REPLY == present ]] && launchctl bootout $1 >/dev/null 2>&1
+  for i in {1..30}; do loaded $1; [[ $REPLY == absent ]] && return 0; sleep .5; done
+  problem "$1 did not stop."; return 1
+}
+window_target() { print gui/$(stat -f %u /dev/console)/local.ups-window }
+service_stop() { unload $label && account_idle } # also ends a countdown timer that outlived the service
+service_start() { launchctl bootstrap system $daemon 2>/dev/null; loaded $label; [[ $REPLY == present ]] }
+daemon_text() { print -r -- '<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>local.ups-client</string>
+<key>ProgramArguments</key><array><string>'$base'/upsmon-service</string></array>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><true/>
+<key>StandardErrorPath</key><string>'$base'/log/upsmon.log</string>
+<key>StandardOutPath</key><string>'$base'/log/upsmon.log</string>
+</dict></plist>' }
+agent_text() { print -r -- '<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>local.ups-window</string>
+<key>ProgramArguments</key><array><string>'$base'/ups-window</string></array>
+<key>EnvironmentVariables</key><dict>
+<key>UPS_STATE_DIR</key><string>'$base'/state</string>
+<key>UPS_STARTED</key><string>'$base'/log/started</string>
+<key>UPS_LOADED</key><string>'$base'/log/loaded</string>
+<key>UPS_LOG_ONLY</key><string>'$base'/log-only</string>
+<key>DIALOG</key><string>'$base'/Dialog.app/Contents/MacOS/dialogcli</string>
+</dict>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><true/>
+<key>LimitLoadToSessionType</key><string>Aqua</string>
+</dict></plist>' }
+
+# --- mode ------------------------------------------------------------------------------
+command_mode() { case $1 in "$base/log-only") print log-only ;; "$armed_command") print armed ;; *) print unknown ;; esac }
+log_only_text() { print -r -- "#!/bin/sh
+echo \"\$(date '+%Y-%m-%d %H:%M:%S') LOG-ONLY: this Mac would shut down here\" >> '$base/log/log-only.log'" }
+mode_read() { # sets mode from the configuration file; anything unexpected is unknown
+  mode=unknown; local text; text=$(<$base/etc/upsmon.conf) 2>/dev/null || return 1
+  [[ $(print -r -- "$text" | grep -c '^[[:space:]]*SHUTDOWNCMD') == 1 && $(print -r -- "$text" | grep '^[[:space:]]*RUN_AS_USER') == "RUN_AS_USER $account" ]] || return 1
+  [[ $text =~ $'(^|\n)SHUTDOWNCMD "([^"\n]*)"(\n|$)' ]] || return 1
+  mode=$(command_mode "$match[2]"); [[ $mode == log-only && "$(<$base/log-only)" != "$(log_only_text)" ]] && mode=unknown
+  [[ $mode != unknown ]]
+}
+workers() { ps -axo user=,args= | awk -v p="$base/nut/sbin/upsmon" '$2 == p { print $1 }' | LC_ALL=C sort -u | tr '\n' ' ' }
+running_in() { # mode: the live service loaded exactly the present configuration, in this mode
+  local pid text expected="$(print -l $account $parent_user | LC_ALL=C sort -u | tr '\n' ' ')"
+  mode_read && [[ $mode == $1 ]] || return 1
+  pid=$(launchctl print $label 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }'); [[ $pid == <1-> ]] || return 1
+  text=$(<$base/log/loaded) 2>/dev/null || return 1
+  [[ $text == "pid=$pid
+conf=$(shasum -a 256 $base/etc/upsmon.conf | cut -d' ' -f1)
+shutdown="* && "$(command_mode "${text##*shutdown=}")" == $1 && "$(workers)" == $expected ]]
+}
+wait_running() { local i; for i in {1..30}; do running_in $1 && { sleep 1; running_in $1 && return 0 }; sleep .5; done; return 1 }
+set_mode() { # log-only|armed, with the service stopped
+  local text from to; mode_read || return 1; [[ $mode == $1 ]] && return 0
+  from=$armed_command to=$base/log-only; [[ $1 == armed ]] && from=$base/log-only to=$armed_command
+  text=$(<$base/etc/upsmon.conf) || return 1
+  ( umask 077; print -r -- "${text/SHUTDOWNCMD \"$from\"/SHUTDOWNCMD \"$to\"}" > $base/etc/upsmon.conf.new ) && mv -f $base/etc/upsmon.conf.new $base/etc/upsmon.conf || return 1
+  mode_read && [[ $mode == $1 ]]
+}
+
+# --- removal, also used to undo a failed installation ------------------------------------
+teardown() {
+  local -i bad=0; local item f prev target=$(window_target)
+  if (( started )); then
+    unload $target || return 1
+    unload $label || return 1
+    if (( made_user )); then account_idle || return 1; fi
+  fi
+  if (( made_sleep )); then
+    prev=$(<$base/etc/previous-sleep) 2>/dev/null
+    [[ $prev == <-> ]] && { [[ "$(sleep_minutes)" == $prev ]] || pmset -c sleep $prev } && [[ "$(sleep_minutes)" == $prev ]] && say "The previous sleep setting is back." || { problem "set system sleep yourself in System Settings > Energy."; bad=1 }
+  fi
+  (( made_user )) && { record_delete Users "$user_guid" || bad=1 }
+  (( made_group && ! bad )) && { record_delete Groups "$group_guid" || bad=1 }
+  for item f in "$made_daemon" $daemon "$made_agent" $agent; do
+    (( item )) && { rm -f -- "${f:?}"; [[ -e $f ]] && { problem "$f could not be removed."; bad=1 } }
+  done
+  (( bad )) && return 1 # keep the recorded identity, so uninstall can be repeated
+  if (( made_base )); then
+    for item in $contents; do rm -rf -- "${base:?}/$item"; done
+    rmdir $base 2>/dev/null || { problem "$base still has files this script did not create. They were left alone."; return 1 }
+  fi
+}
+uninstall() {
+  need_root; local k v
+  [[ -e $base || -L $base ]] || { record Users; [[ $REPLY == absent ]] || die "$base is gone but the account $account is there, or could not be checked. Ask before removing it."; die "nothing is installed." }
+  [[ -d $base && ! -L $base ]] && account_load || die "$base has no valid installation record. Nothing was changed."
+  # Look at everything first. Continue only if each part is ours or already gone.
+  for k in Users Groups; do record $k; case $REPLY in present) account_matches $k || die "nothing was changed."; [[ $k == Users ]] && made_user=1 || made_group=1 ;; error) die "$account could not be looked up. Nothing was changed." ;; esac; done
+  if [[ -e $daemon || -L $daemon ]]; then [[ ! -L $daemon && "$(<$daemon)" == "$(daemon_text)" ]] || die "$daemon is not as installed. Nothing was changed."; made_daemon=1; fi
+  if [[ -e $agent || -L $agent ]]; then [[ ! -L $agent && "$(<$agent)" == "$(agent_text)" ]] || die "$agent is not as installed. Nothing was changed."; made_agent=1; fi
+  loaded $label; case $REPLY in error) die "launchd could not be asked. Nothing was changed." ;; present) (( made_daemon && made_user )) || die "the service runs without its files or account. Nothing was changed." ;; esac
+  [[ -e $base/etc/previous-sleep ]] && made_sleep=1
+  made_base=1 started=1
+  teardown || die "removal is not complete. Fix the problem above and run it again."
+  say "Removed. This Mac has no UPS protection now. The original NUT package stays installed."
+}
+
+# --- installation ------------------------------------------------------------------------
+sleep_minutes() { pmset -g custom | awk '/^AC Power/ { a = 1 } a && $1 == "sleep" { print $2; exit }' }
+nut_ready() {
+  local f
+  for f in $nut_src/bin/upsc $nut_src/sbin/{upsmon,upssched}; do
+    [[ -x $f ]] || { problem "Missing $f. Install NUT with sudo /opt/local/bin/port install nut (MacPorts) or brew install nut (Homebrew)."; return 1 }
+  done
+  for f in $nut_libs; do
+    [[ -f $f && -r $f ]] || { problem "Missing $provider library $f. Check the installed package versions."; return 1 }
+  done
+}
+copy_nut() {
+  local n=$base/nut f lib listing; local -a libs
+  mkdir -p $n/bin $n/sbin $n/lib && cp $nut_src/sbin/{upsmon,upssched} $n/sbin/ && cp $nut_src/bin/upsc $n/bin/ || die "could not copy NUT."
+  cp -L $nut_libs $n/lib/ || die "could not copy the $provider libraries."
+  chmod 755 $n/bin/* $n/sbin/* $n/lib/* || die "could not prepare NUT."
+  # Keep the service independent of package upgrades. Reject unknown dependencies before running it.
+  for f in $n/bin/* $n/sbin/* $n/lib/*; do
+    listing=$(otool -L $f) || die "could not inspect $f"
+    libs=( ${(f)"$(print -r -- "$listing" | awk 'NR > 1 {print $1}')"} )
+    (( $#libs )) || die "no dependencies found for $f"
+    for lib in $libs; do
+      case $lib in
+        /usr/lib/*|/System/Library/*) continue ;;
+        /opt/homebrew/*|/opt/local/*) [[ -f $n/lib/${lib:t} ]] || die "unexpected library $lib" ;;
+        *) die "unexpected library $lib" ;;
+      esac
+      install_name_tool -change $lib $n/lib/${lib:t} $f 2>/dev/null || die "could not adjust $f"
+    done
+    if [[ $f == *.dylib ]]; then install_name_tool -id $n/lib/${f:t} $f 2>/dev/null || die "could not adjust $f"; fi
+    codesign --force --sign - $f 2>/dev/null || die "could not sign $f"
+    listing=$(otool -L $f) || die "could not verify $f"
+    [[ $listing != */opt/homebrew/* && $listing != */opt/local/* ]] || die "a copied file still uses $provider."
+  done
+  $n/bin/upsc -V >/dev/null 2>&1 || die "the copied NUT does not run."
+}
+copy_dialog() { # works inside $base, where only root can swap files
+  local t=$base/tmp ok; mkdir -m 700 $t $t/m || die "no temporary folder."
+  if [[ -n $dmg ]]; then cp $dmg $t/d.dmg; else curl -fsSL -o $t/d.dmg $dialog_url; fi || die "swiftDialog could not be downloaded."
+  [[ "$(shasum -a 256 $t/d.dmg | cut -d' ' -f1)" == $dialog_sha ]] || die "the swiftDialog download is not the expected file."
+  hdiutil attach -quiet -nobrowse -readonly -mountpoint $t/m $t/d.dmg || die "swiftDialog could not be opened."
+  ditto $t/m/Dialog.app $base/Dialog.app; ok=$?; hdiutil detach -quiet $t/m || hdiutil detach -quiet -force $t/m || die "the swiftDialog disk image is still open."
+  (( ok == 0 )) && codesign --verify --deep --strict $base/Dialog.app 2>/dev/null && [[ "$(codesign -dv $base/Dialog.app 2>&1)" == *"TeamIdentifier=$dialog_team"* ]] || die "swiftDialog's signature is not valid."
+  rm -rf -- "${base:?}/tmp"
+}
+install_all() {
+  need_root
+  [[ $(uname -m) == arm64 ]] || die "Apple silicon required."
+  endpoint "${1:-}"; shift
+  local seconds=180 user password k f conf timers prev window=$(window_target)
+  if [[ $# -gt 0 && $1 != --keep-awake ]]; then seconds=$1; shift; fi
+  valid_seconds "$seconds"
+  (( $# == 0 )) || [[ $# == 1 && $1 == --keep-awake ]] || die "expected [seconds] [--keep-awake]."
+  # Everything that must not exist yet. Nothing is changed until all of this is clear.
+  for f in $base $daemon $agent; do [[ -e $f || -L $f ]] && die "$f already exists. If it is from an earlier installation, run: sudo ./setup uninstall"; done
+  for k in $label $window; do loaded $k; [[ $REPLY == absent ]] || die "$k is already loaded, or launchd could not be asked."; done
+  for k in Users Groups; do record $k; [[ $REPLY == absent ]] || die "$account already exists in $k, or could not be looked up."; done
+  nut_ready || die "NUT is incomplete."
+  if [[ ${1:-} == --keep-awake ]]; then
+    laptop && die "--keep-awake requires a desktop."
+    prev=$(sleep_minutes); [[ $prev == <-> ]] || die "the sleep setting could not be read."
+  fi
+  read -r "user?UPS account name: "; read -rs "password?UPS account password (not shown): "; print
+  [[ $user =~ '^[A-Za-z0-9_-]+$' && $password =~ '^[A-Za-z0-9_-]+$' ]] || die "use the name and password exactly as given (letters, digits, - and _)."
+
+  mkdir -p ${base:h} ${daemon:h} ${agent:h} && mkdir $base || die "could not create $base."
+  installing=1 made_base=1
+  mkdir $base/{etc,state,log,pid} || die "could not create the folders."
+  say "Copying NUT..."; copy_nut
+  say "Getting swiftDialog..."; copy_dialog
+  for f in ups-event ups-window upsmon-service; do cp $here/$f $base/$f && chmod 755 $base/$f && cmp -s $here/$f $base/$f || die "could not copy $f."; done
+  put $base/log-only 755 "$(log_only_text)"
+  put $base/etc/client.conf 644 "UPS=$ups
+NUT_PREFIX=$base/nut"
+  # Filled in by the shell itself: arguments of sed and other programs are visible to every user in ps.
+  conf=$(<$here/upsmon.conf) && timers=$(<$here/upssched.conf) || die "the templates could not be read."
+  conf=${conf//@UPS@/$ups}; conf=${conf//@USER@/$user}; conf=${conf//@PASSWORD@/$password}
+  conf=${conf//@NUT@/$base/nut}; conf=${conf//@RUNAS@/$account}; conf=${conf//@SHUTDOWNCMD@/$base/log-only}
+  timers=${timers//@LIB@/$base}; timers=${timers//@STATE@/$base/state}; timers=${timers//@SECONDS@/$seconds}
+  [[ $conf$timers =~ '@[A-Z]+@' ]] && die "a template value was not filled in."
+  put $base/etc/upsmon.conf 600 "$conf"; put $base/etc/upssched.conf 644 "$timers"
+  mode_read; [[ $mode == log-only ]] || die "the configuration is not log-only."
+  account_create
+  chown -R root:wheel $base && chown $account:$account $base/state || die "file ownership could not be set." # root never writes to state/ again
+  if [[ -z $stage ]]; then [[ "$(stat -f '%Su %Lp' $base/etc/upsmon.conf $base/state $base/log $base/pid)" == "root 600
+$account 755
+root 755
+root 755" ]] || die "file ownership is not as expected."; fi
+  # Finish and validate both plists inside the installation before publishing either.
+  # A hard link creates a complete file without replacing an existing destination.
+  local dp=$base/etc/daemon.plist ap=$base/etc/agent.plist
+  put $dp 644 "$(daemon_text)"
+  put $ap 644 "$(agent_text)"
+  plutil -lint -s $dp $ap || die "a service file is not valid."
+  chown root:wheel $dp $ap || die "service file ownership could not be set."
+  [[ ! -e $daemon && ! -L $daemon ]] && ln -h $dp $daemon || die "could not publish $daemon."
+  made_daemon=1
+  [[ ! -e $agent && ! -L $agent ]] && ln -h $ap $agent || die "could not publish $agent."
+  made_agent=1
+  rm -f -- $dp $ap || die "could not remove the temporary service files."
+  if [[ -n $prev ]]; then
+    put $base/etc/previous-sleep 644 "$prev"; made_sleep=1
+    pmset -c sleep 0 && [[ "$(sleep_minutes)" == 0 ]] || die "automatic system sleep could not be turned off."
+    say "Automatic system sleep is off. The display can still sleep."
+  fi
+  started=1
+  service_start || die "the service did not start."
+  wait_running log-only || die "the service does not run in log-only mode. Last messages:
+$(tail -n 5 $base/log/upsmon.log 2>/dev/null)"
+  if [[ $window != gui/0/* ]]; then
+    launchctl bootstrap ${window%/*} $agent 2>/dev/null; loaded $window; [[ $REPLY == present ]] || die "the warning window did not start."
+  fi
+  installing=0
+  say "Installed in LOG-ONLY mode with a $seconds second countdown. This Mac will not shut down."; run_status
+}
+
+# --- everyday commands -------------------------------------------------------------------
+ups_status() { $1 -W 5 $ups ups.status 2>/dev/null }
+healthy_mains() {
+  case " $1 " in
+    *" OB "*|*" FSD "*|*" LB "*|*" OFF "*|*" ALARM "*|*" OVER "*|*" RB "*) return 1 ;;
+    *" OL "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+check() {
+  local bad=0 s; say "Mac:           $(sysctl -n hw.model), macOS $(sw_vers -productVersion), $(uname -m)$(laptop && print ', laptop')"
+  say "Server:        $ups"
+  say "FileVault:     $(fdesetup status | head -1)"
+  s=$(sleep_minutes); say "System sleep:  ${${s/#%0/off}:-unknown}$([[ $s == <1-> ]] && print ' min')"
+  [[ $(uname -m) == arm64 ]] || { problem "only Apple silicon was tested."; bad=1 }
+  if nut_ready; then
+    say "NUT:           $provider $($nut_src/bin/upsc -V 2>&1 | grep -o '2\.[0-9.]*' | head -1)"
+    s=$(ups_status $nut_src/bin/upsc)
+    if [[ -n $s ]]; then
+      say "UPS:           answers, status $s"
+      healthy_mains "$s" || { problem "verify stable mains and clear UPS alarms before setup."; bad=1 }
+    else problem "the UPS monitor does not answer. Check the LAN route to the NUT server and Terminal Local Network access."; bad=1; fi
+  else bad=1; fi
+  (( bad )) && { say "Not ready yet."; return 1 }; say "Ready."
+}
+run_status() {
+  installed; load_endpoint; local text now pid who s
+  text=$(<$base/log/loaded) 2>/dev/null; pid=${${text#pid=}%%$'\n'*}; now=$(command_mode "${text##*shutdown=}"); who=$(workers)
+  if [[ -z $who ]]; then problem "the service is not running."; now=stopped; fi
+  if (( EUID == 0 )) && ! running_in $now; then problem "the running service does not match its configuration."; now=unknown; fi
+  case $now in log-only) say "Mode:      LOG-ONLY, this Mac will not shut down" ;; armed) say "Mode:      ARMED, this Mac really shuts down" ;; *) problem "mode $now. Treat this Mac as unprotected, but able to shut down." ;; esac
+  say "Countdown: $(awk '$4 == "START-TIMER" { print $6 }' $base/etc/upssched.conf) seconds"
+  [[ -n $who ]] && { [[ $who == "$(print -l $account $parent_user | LC_ALL=C sort -u | tr '\n' ' ')" ]] && say "Service:   running as $account, $parent_user only for the shutdown" || problem "upsmon runs as '$who'." }
+  loaded $(window_target); [[ $REPLY == present ]] && say "Window:    running" || say "Window:    not running (normal when nobody is logged in)"
+  say "Server:    $ups"
+  s=$(ups_status $base/nut/bin/upsc); say "UPS:       ${s:-no answer from here}"
+  # The service account can change its own event log, so root does not open it.
+  if (( EUID == 0 )); then say "Events:    run ./setup status without sudo to see them"
+  else say "Last events:"; [[ -f $base/state/events.log ]] && tail -n 5 $base/state/events.log | LC_ALL=C tr -cd '\11\12\40-\176'; fi
+  true
+}
+confirm() { local answer; read -r "answer?Type SHUT DOWN to continue: "; [[ $answer == "SHUT DOWN" ]] || die "nothing was changed." }
+control() {
+  need_root; installed
+  account_load || die "the installation record is not valid."
+  account_matches Users && account_matches Groups || die "unexpected service account."
+}
+arm_ready() {
+  local s
+  running_in log-only || die "the service is not running in verified log-only mode."
+  # This is the endpoint the live secondary actually monitors. Never arm on
+  # an online reading from another server if the two files disagree.
+  [[ $(awk '$1 == "MONITOR" {print $2, $3, $6}' $base/etc/upsmon.conf) == "$ups 1 secondary" ]] || die "monitor and client endpoints do not match."
+  s=$(ups_status $base/nut/bin/upsc) || die "the UPS must answer before arming."
+  healthy_mains "$s" || die "unsafe UPS status: $s. Verify stable mains before arming."
+}
+arm() {
+  control; load_endpoint; laptop && die "this is a laptop. Real shutdowns are only for desktop Macs."
+  local seconds=$(awk '$4 == "START-TIMER" && $5 == "deadline" { print $6 }' $base/etc/upssched.conf)
+  valid_seconds "$seconds"; arm_ready
+  say "Monitoring $ups. A sleeping Mac may miss an outage."
+  say "This Mac WILL SHUT DOWN after a $seconds second countdown and NUT's final delay. Unsaved work may be lost."; confirm
+  arm_ready
+  [[ $(awk '$4 == "START-TIMER" && $5 == "deadline" { print $6 }' $base/etc/upssched.conf) == "$seconds" ]] || die "the countdown changed, so nothing was armed."
+  if service_stop && set_mode armed && service_start && wait_running armed; then say "ARMED. Undo with: sudo ./setup log-only"; return; fi
+  service_stop && set_mode log-only && service_start && wait_running log-only && die "arming failed. The Mac is back in log-only mode."
+  die "arming failed and log-only mode could not be confirmed. Run: sudo ./setup uninstall"
+}
+log_only() {
+  control; service_stop || die "the service could not be stopped. This Mac may still shut down."
+  set_mode log-only || die "the configuration is not as expected. The service stays stopped, so this Mac will not shut down and is not protected."
+  service_start && wait_running log-only || die "the configuration is log-only, but the service is not running properly."
+  say "LOG-ONLY. This Mac will not shut down."
+}
+countdown() {
+  local seconds=${1:-0} text was; valid_seconds $seconds; control
+  mode_read || die "the mode is unknown."; was=$mode
+  text=$(<$base/etc/upssched.conf) && [[ $text =~ 'AT ONBATT \* START-TIMER deadline [0-9]+' ]] || die "the timer settings are not as expected."
+  service_stop || die "the service could not be stopped."
+  put $base/etc/upssched.conf 644 "${text/$MATCH/AT ONBATT * START-TIMER deadline $seconds}"
+  service_start && wait_running $was || die "the service is not running properly."
+  say "The countdown is now $seconds seconds."
+}
+test_log() {
+  control; local log=$base/log/log-only.log i new; local -i before=0
+  mode_read || die "the mode is unknown, so nothing was sent."
+  [[ $mode == log-only ]] || die "test-log requires log-only mode, nothing was sent."
+  running_in log-only || die "the running service does not match its configuration, so nothing was sent."
+  say "Testing the log-only action."
+  [[ -e $log ]] && before=$(stat -f %z $log)
+  NUT_PIDPATH=$base/pid NUT_ALTPIDPATH=$base/pid NUT_CONFPATH=$base/etc NUT_STATEPATH=$base/state $base/nut/sbin/upsmon -c fsd >/dev/null 2>&1 || die "upsmon did not accept the request."
+  for i in {1..40}; do # only a line written after the request counts
+    new=$(tail -c +$(( before + 1 )) $log 2>/dev/null); [[ $new == *"LOG-ONLY: this Mac would shut down here"* ]] && break; new=; sleep .5
+  done
+  [[ -n $new ]] || die "the log-only command did not run within 20 seconds."
+  say "$new"; wait_running log-only || die "the test ran, but the service did not come back."; say "PASSED. The service is running again."
+}
+
+case ${1:-} in
+  check) endpoint "${2:-}"; check ;;
+  install) shift; install_all "$@" ;;
+  status) run_status ;;
+  countdown) countdown "${2:-}" ;;
+  arm) arm ;;
+  log-only) log_only ;;
+  test-log) test_log ;;
+  uninstall) uninstall ;;
+  help|--help|'') sed -n '2,10p' "$0" ;;
+  *) die "unknown command. See ./setup help" ;;
+esac

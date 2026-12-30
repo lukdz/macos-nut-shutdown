@@ -1,0 +1,82 @@
+#!/bin/zsh -f
+# Runs in the logged-in user's session. Shows the state written by ups-event with
+# swiftDialog. Display only: closing it or losing it never affects the shutdown.
+# Needs UPS_STATE_DIR. DIALOG is the swiftDialog binary. UPS_TEST=1 labels a rehearsal.
+: ${UPS_STATE_DIR:?} ${DIALOG:?}
+zmodload zsh/datetime
+typeset -i deadline=0 pid=0 reminded=999999 left=0 unknown_since=0 unknown_shown=0
+state= shown=
+cmd=$(mktemp -t ups-window) || exit 1
+trap 'exit 0' TERM INT
+trap close EXIT
+# The label appears only if the running service itself reported the log-only command.
+test_note() {
+  [[ -n ${UPS_TEST:-} ]] || { [[ -n ${UPS_LOADED:-} ]] && grep -qxF "shutdown=$UPS_LOG_ONLY" $UPS_LOADED 2>/dev/null } || return 0
+  print '<br><br>**TEST: this Mac will not shut down.**'
+}
+
+close() { (( pid )) && kill $pid 2>/dev/null; pid=0 }
+show() { # icon colour title message [extra options]
+  close; : > $cmd
+  $DIALOG --title "$3" --message "$4$(test_note)" --icon "SF=$1,colour=$2" --commandfile $cmd \
+    --width 560 --height 300 --messagefont size=17 --position top \
+    "${@:5}" --moveable --ontop --hidedefaultkeyboardaction >/dev/null 2>&1 &
+  pid=$!
+}
+battery() {
+  local c; [[ -f $UPS_STATE_DIR/charge ]] && c=$(head -c 16 $UPS_STATE_DIR/charge 2>/dev/null)
+  [[ ${c:-} =~ '^[0-9]{1,3}(\.[0-9]{1,4})?$' ]] && print "UPS battery: ${c%%.*}%" || print "UPS battery: unknown"
+}
+countdown_text() {
+  print -r -- "This Mac shuts down at **$(strftime %H:%M:%S $deadline)** unless power returns.<br>$(battery)"
+}
+countdown() {
+  show bolt.slash.fill red "Power cut: save your work" "$(countdown_text)" --timer $left --button1text Hide
+}
+
+while true; do
+  new= newdeadline=0
+  [[ -f $UPS_STATE_DIR/state && -r $UPS_STATE_DIR/state ]] || { sleep 1; continue }
+  # Left over from before the service last started, for example before a shutdown.
+  [[ -n ${UPS_STARTED:-} && $UPS_STATE_DIR/state -ot $UPS_STARTED ]] && { sleep 1; continue }
+  while IFS== read -r key value; do
+    case $key in state) new=$value ;; deadline) newdeadline=$value ;; esac
+  done 2>/dev/null < <(head -c 200 $UPS_STATE_DIR/state)
+  # Never do arithmetic on anything but a plain, bounded number: zsh would evaluate it.
+  [[ $newdeadline =~ '^[0-9]{1,10}$' ]] || { sleep 1; continue }
+  if [[ -n $new && "$new $newdeadline" != $shown ]]; then
+    previous=${shown%% *}; shown="$new $newdeadline"; deadline=$newdeadline
+    left=$(( deadline - EPOCHSECONDS ))
+    case $new in
+      onbatt)
+        reminded=999999
+        if (( left > 0 )); then
+          countdown
+          if (( left <= 60 )); then reminded=60; elif (( left <= 120 )); then reminded=120; fi
+        fi ;;
+      online)
+        case $previous in
+          onbatt|lost|lowbatt|shutdown) show bolt.fill green "Power is back" "The shutdown is cancelled. You can keep working." --timer 20 --button1text OK ;;
+          unknown) (( unknown_shown )) && show checkmark.circle.fill green "UPS contact is back" "Power is fine and this Mac is protected again." --timer 20 --button1text OK ;;
+        esac ;;
+      lost) show exclamationmark.triangle.fill red "Lost contact with the UPS during a power cut" "This Mac shuts down in a few seconds to be safe. **Save now.**" --button1text Hide ;;
+      unknown) close; unknown_since=EPOCHSECONDS unknown_shown=0 ;; # short gaps are not worth a window
+      lowbatt) show battery.0percent red "UPS battery almost empty" "This Mac is shutting down now. **Save now.**" --button1text Hide ;;
+      shutdown) show power red "Shutting down now" "The power is still out and the time is up." --button1text Hide ;;
+    esac
+  elif [[ $new == unknown ]]; then
+    if (( ! unknown_shown && EPOCHSECONDS - unknown_since >= ${UPS_UNKNOWN_DELAY:-60} )); then
+      unknown_shown=1
+      show questionmark.circle.fill orange "UPS status unknown" "This Mac can't reach the UPS monitor, so it is not protected right now. Power was fine at the last check and nothing will shut down." --button1text OK
+    fi
+  elif [[ $new == onbatt ]]; then
+    left=$(( deadline - EPOCHSECONDS ))
+    for mark in 120 60; do
+      if (( left <= mark && left > 0 && reminded > mark )); then
+        reminded=$mark; countdown; afplay /System/Library/Sounds/Sosumi.aiff &
+      fi
+    done
+    (( pid )) && kill -0 $pid 2>/dev/null && print -r -- "message: $(countdown_text)$(test_note)" >> $cmd
+  fi
+  sleep 1
+done

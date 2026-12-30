@@ -1,0 +1,41 @@
+#!/bin/zsh -f
+# Exercise real NUT scheduling with a loopback dummy driver and a log-only action.
+set -eu
+(( EUID )) || { print "Refusing to run as root."; exit 1 }
+here=${0:A:h}
+tmp=$(mktemp -d /private/tmp/ups-outages.XXXXXX)
+export UPS_TEST_DIR=$tmp/run UPS_TEST_PORT=${UPS_TEST_PORT:-13598}
+events=$UPS_TEST_DIR/state/events.log
+sim() { "$here/rehearse" "$@" }
+await_event() {
+  local i
+  for i in {1..35}; do
+    if [[ -f $events ]] && [[ $(grep -cF "$1" "$events" || true) -ge $2 ]]; then return 0; fi
+    sleep 1
+  done
+  print -u2 "Timed out waiting for $1. Logs in $UPS_TEST_DIR"
+  exit 1
+}
+sim start 12
+trap 'sim stop' EXIT
+trap 'exit 1' INT TERM HUP
+endpoint=sim@127.0.0.1:$UPS_TEST_PORT
+"$here/../setup" check "$endpoint" > "$tmp/check.log"
+sim set "OB DISCHRG" 85
+await_event 'ON BATTERY' 1
+if "$here/../setup" check "$endpoint" > "$tmp/check.log"; then
+  print -u2 "Preflight accepted battery power"; exit 1
+fi
+grep -q 'verify stable mains' "$tmp/check.log"
+print "PASS  Preflight accepted mains and rejected battery power."
+sim set "OL CHRG" 86
+await_event 'ON MAINS' 1
+sleep 13
+if grep -q SHUTDOWN "$events"; then print -u2 "Unexpected shutdown request"; exit 1; fi
+print "PASS  Power returned and the timer was cancelled."
+sim set "OB DISCHRG" 80
+await_event 'ON BATTERY' 2
+await_event 'TEST: a real setup would shut down here' 1
+[[ $(grep -c 'TEST: a real setup' "$events") == 1 ]]
+print "PASS  Sustained outage ran the log-only action once."
+sim status

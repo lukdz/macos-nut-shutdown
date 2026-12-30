@@ -1,0 +1,268 @@
+#!/bin/zsh -f
+# Tests ../setup as an ordinary user. Every privileged tool is a stand-in, all files go to
+# private temporary folders, and the "real" shutdown command only writes a line.
+#   UPS_DIALOG_DMG=<swiftDialog dmg> test/setup-tests      (a few minutes)
+(( EUID )) || { print "Refusing to run as root."; exit 1 }
+setopt null_glob; here=${0:A:h}; setup=$here/../setup; me=$(id -un)
+: ${UPS_DIALOG_DMG:?path to the swiftDialog disk image that setup expects}
+work=$(mktemp -d /private/tmp/ups-setup-tests.XXXXXX)
+[[ $work == /private/tmp/ups-setup-tests.?* && -d $work ]] || { print "No work folder."; exit 1 } # its name is used to end leftover test processes
+print "Working in $work"
+export UPS_DIALOG_DMG UPS_NAME=sim@127.0.0.1:13599
+
+stubs() { # folder: stand-ins read their faults from files in <folder>/fault
+  local d=$1/stubs; mkdir -p $d $1/fault $1/ds/Users $1/ds/Groups $1/Library
+  cat > $d/dscl <<'S'
+#!/bin/zsh -f
+setopt null_glob; top=${0:A:h:h}; op=$2; p=$top/ds$3; print -r -- "$*" >> $top/dscl.log
+[[ -s $top/fault/dscl && "$*" =~ "$(<$top/fault/dscl)" ]] && { print -u2 "DS Error: -14120 (eDSPermissionError)"; exit 40 }
+none() { print -u2 "<dscl_cmd> DS Error: -14136 (eDSRecordNotFound)"; exit 56 }
+case $op in
+-list) [[ -s $top/fault/partial && $3 == "$(<$top/fault/partial)" ]] && { print "_www 70"; exit 0 }
+  if [[ -s $top/fault/late && $3 == /Groups ]]; then
+    case $(<$top/fault/late) in
+      Users|Groups) mkdir -p "$top/ds/$(<$top/fault/late)/_upsclient" ;;
+      Agent) print foreign > "$top/Library/LaunchAgents/local.ups-window.plist" ;;
+    esac
+    rm "$top/fault/late"
+  fi
+  # Keep the fake ID pool independent of the local accounts.
+  [[ $3 == /Users ]] && print "root 0" || print "wheel 0"
+  for f in $p/*/$4; do print "${f:h:t} $(<$f)"; done ;;
+-read) [[ -d $p ]] || none
+  [[ -e $p/$4 ]] || { print "No such key: $4"; exit 0 }
+  case $4 in
+    RealName) print "$4:\n $(<$p/$4)" ;;
+    IsHidden) print "dsAttrTypeNative:IsHidden: $(<$p/$4)" ;;
+    *) print "$4: $(<$p/$4)" ;;
+  esac ;;
+-create) [[ -d $p ]] || { mkdir -p $p; print ${3:t} > $p/RecordName; uuidgen > $p/GeneratedUID }; [[ -n ${4:-} ]] && print -r -- "$5" > $p/$4; exit 0 ;;
+-delete) [[ -d $p ]] || none; mkdir -p $top/deleted; mv $p $top/deleted/${3:h:t}.$RANDOM ;;
+esac
+S
+  cat > $d/launchctl <<'S'
+#!/bin/zsh -f
+top=${0:A:h:h}; print -r -- "$*" >> $top/launchctl.log; l=$top/launchd; mkdir -p $l
+[[ -s $top/fault/launchctl && "$*" =~ "$(<$top/fault/launchctl)" ]] && exit 5
+case $1 in
+print) n=${2:t}; [[ -e $l/$n ]] || exit 113; print "\tpid = $(<$l/$n)" ;;
+bootstrap) n=${${3:t}%.plist}; [[ -e $l/$n ]] && exit 5; print 0 > $l/$n; [[ $n == local.ups-window ]] && exit 0; run=$l/run.$$; : > $run # one per start, so an old loop never serves a new start
+  # As launchd does: run it, note its process ID, restart it when it ends. Broadcasts go to the stand-in for wall.
+  sed "s|^PATH=.*|PATH=$top/stubs:/usr/bin:/bin:/usr/sbin:/sbin|" $top/Library/UPSClient/upsmon-service > $top/service; chmod 755 $top/service
+  ( while [[ -e $run ]]; do UPS_BASE=$top/Library/UPSClient $top/service >> $top/Library/UPSClient/log/upsmon.log 2>&1 & print $! > $l/$n.new; [[ -e $run ]] && mv $l/$n.new $l/$n; wait $!; sleep .5; done ) </dev/null >/dev/null 2>&1 &! ;;
+bootout) n=${2:t}; [[ -e $l/$n ]] || exit 113; mv $l/$n $l/$n.old; for r in $l/run.*(N); do [[ $n == local.ups-client ]] && mv $r $l/ended.${r:e}; done; /usr/bin/pkill -f "^$top/Library/UPSClient/nut/sbin/"; true ;;
+esac
+S
+  print '#!/bin/sh\ncat >> "${0%/*}/../wall.log"' > $d/wall
+  print '#!/bin/sh\necho "$*" >> "${0%/*}/../chown.log"; [ ! -s "${0%/*}/../fault/chown" ]' > $d/chown
+  print '#!/bin/sh\ncat "${0%/*}/../fault/laptop" 2>/dev/null; true' > $d/ioreg
+  print '#!/bin/zsh -f\ntop=${0:A:h:h}; [[ $1 == -g ]] && { print "Battery Power:\\n sleep 9\\nAC Power:\\n sleep $(<$top/sleep)"; exit 0 }; [[ -s $top/fault/pmset ]] && exit 1; print $3 > $top/sleep' > $d/pmset
+  print '#!/bin/sh\ntop="${0%/*}/.."; [ -s "$top/fault/pgrep" ] && exit 3; [ -e "$top/fault/process" ] && { echo 1; exit 0; }; exit 1' > $d/pgrep
+  print '#!/bin/sh\necho "$*" >> "${0%/*}/../pkill.log"' > $d/pkill
+  print '#!/bin/sh\necho "pretend shutdown" >> "${0%/*}/pretended"' > $1/pretend-shutdown
+  chmod 755 $d/* $1/pretend-shutdown; print 10 > $1/sleep
+}
+new() {
+  top=$work/$1; stubs $top; export UPS_STAGE=$top UPS_ACCOUNT=${2:-_upsclient}; base=$top/Library/UPSClient
+  mkdir -p $top/Library/LaunchDaemons $top/Library/LaunchAgents
+  # Optional signed MacPorts packages extracted under a temporary opt/local.
+  if [[ -n ${UPS_TEST_MACPORTS:-} ]]; then
+    mkdir $top/opt && ln -s "$UPS_TEST_MACPORTS" $top/opt/local || exit 1
+  fi
+}
+install() { print "tester\nlocal-test" | $setup install "$UPS_NAME" 60 "$@" > $top/out 2>&1 }
+run() { $setup "$@" > $top/out 2>&1 }
+ok() { print "ok    $name: $1" }
+bad() { print "FAIL  $name: $1"; sed 's/^/        /' $top/out | tail -12 }
+expect() { local what=$1; shift; "$@" && ok "$what" || bad "$what" }
+says() { grep -qF -- "$1" $top/out }
+silent() { ! grep -qF -- "$1" $top/out }
+clean() { [[ ! -e $base && -z "$(print $top/Library/LaunchDaemons/* $top/Library/LaunchAgents/*)" && ! -e $top/ds/Users/$UPS_ACCOUNT && ! -e $top/ds/Groups/$UPS_ACCOUNT && ! -e $top/launchd/local.ups-client && $(<$top/sleep) == 10 ]] }
+gone() { # launchd waits for its processes, the stand-in does not: allow a moment, then require it stays gone
+  local i; for i in {1..20}; do /usr/bin/pgrep -f "^$base/nut/sbin/upsmon" > /dev/null || { print "gone after $(( i * 0.25 ))s" >> $top/out; sleep 3; ! /usr/bin/pgrep -f "^$base/nut/sbin/upsmon" > /dev/null; return }; sleep .25; done; return 1 }
+untouched() { [[ ! -e $base && ! -e $top/dscl.log ]] || { [[ ! -e $base ]] && ! grep -q -- '-create\|-delete' $top/dscl.log } }
+
+refuses() { # name fault-file content message: must stop before changing anything
+  name=$1; new $1; print -r -- "$3" > $top/fault/$2; install; expect "stops" says "$4"; expect "changes nothing" clean
+}
+undoes() { # name fault-file content: fails halfway and must undo everything
+  name=$1; new $1 ${4:-}; print -r -- "$3" > $top/fault/$2; install --keep-awake; expect "reports the undo" says "Undone. Nothing was left behind."; expect "does not claim success" silent "Installed in"; expect "leaves nothing" clean
+}
+t_endpoint() {
+  name=endpoint; new endpoint
+  local addr
+  for addr in '' 'ups' 'ups@host:0' 'ups@host:65536' 'ups@a:b' 'ups@server;id' 'ups@host$(id)' $'ups@a\nBAD' '-q@host' 'ups@-host' 'ups@host x'; do
+    run install "$addr"
+    expect "invalid address rejected" says "STOP:"
+    expect "nothing created" untouched
+  done
+  for addr in 'office_1@ups.example.net' 'ups-2@127.0.0.1:65535'; do
+    run install "$addr" --bogus
+    expect "valid address gets to timer validation" says "5 to 1800"
+  done
+  run install "$UPS_NAME" 60 --wrong; expect "unknown flag refused" says "expected [seconds]"
+  print '"BatteryInstalled" = Yes' > $top/fault/laptop
+  run install "$UPS_NAME" --keep-awake; expect "sleep override refused on laptop" says "requires a desktop"
+}
+t_missing_lib() {
+  name=missing-lib; new $name
+  mkdir -p $top/opt
+  [[ -L $top/opt/local ]] && unlink $top/opt/local
+  mkdir -p $top/opt/local/{bin,sbin}
+  for f in bin/upsc sbin/upsmon sbin/upssched; do ln -s /usr/bin/true $top/opt/local/$f; done
+  install
+  expect "MacPorts dependencies checked before install" says "Missing MacPorts library"
+  expect "nothing created" clean
+}
+t_reboot() {
+  name=reboot; new reboot $me; install
+  local pidfile=$base/pid/upsmon.pid label=system/local.ups-client
+  local daemon=$top/Library/LaunchDaemons/local.ups-client.plist
+  local u=$top/ds/Users/$me
+  print "$me" > $u/RealName
+  $top/stubs/launchctl bootout $label
+  expect "stopped before simulated reboot" gone
+  # A live unrelated PID, with a file left over from a previous boot.
+  print $$ > $pidfile; touch -t 200001010000 $pidfile
+  $top/stubs/launchctl bootstrap system $daemon
+  local i
+  for i in {1..15}; do
+    sleep 1
+    run status
+    says "Mode:      LOG-ONLY" && break
+  done
+  expect "recovers after PID reuse" says "Mode:      LOG-ONLY"
+  expect "discarded previous boot record" grep -q 'previous boot' $base/log/upsmon.log
+  expect "new monitor owns a different PID" test "$(<$pidfile)" != "$$"
+  run uninstall; expect "leaves nothing" clean
+}
+t_pid_guard() {
+  name=pid-guard; new pid-guard
+  mkdir -p $base/{etc,log,pid,nut/sbin}
+  print 'SHUTDOWNCMD "/usr/bin/true"' > $base/etc/upsmon.conf
+  ln -s /usr/bin/true $base/nut/sbin/upsmon
+  local p=$base/pid/upsmon.pid
+  print $$ > $p
+  UPS_BASE=$base $here/../upsmon-service > $top/out 2>&1
+  expect "keeps current boot record" grep -qx "$$" $p
+  mv $p $top/other; touch -t 200001010000 $top/other; ln -s $top/other $p
+  UPS_BASE=$base $here/../upsmon-service > $top/out 2>&1
+  expect "refuses symlink" says "Unexpected upsmon PID path"
+  expect "leaves symlink intact" test -L $p
+  expect "leaves target intact" grep -qx "$$" $top/other
+}
+t_full() {
+  name=full; new full $me; install --keep-awake; expect "installs log-only" says "Installed in LOG-ONLY"; expect "status shows log-only" says "Mode:      LOG-ONLY"; expect "service runs" says "Service:   running"
+  if [[ -n ${UPS_TEST_MACPORTS:-} ]]; then
+    expect "copies MacPorts dependencies" [ -f $base/nut/lib/libz.1.dylib ]
+    expect "runs the relocated client" $base/nut/bin/upsc -W 5 $UPS_NAME ups.status
+  fi
+  expect "sleep off" [ "$(<$top/sleep)" = 0 ]; expect "password only in its file" [ "$(grep -rl local-test $base | wc -l | tr -d ' ')" = 1 ]
+  run install "$UPS_NAME"; expect "refuses a second install" says "already exists"
+  run test-log; expect "test passes" says "PASSED"
+  run countdown 240; expect "countdown changes" says "now 240 seconds"
+  for invalid in 0 4 05 5.0 1801; do
+    run countdown $invalid; expect "refuses timer $invalid" says "5 to 1800"
+  done
+  run countdown 5; expect "five second countdown" says "now 5 seconds"
+  expect "exactly one five second timer" grep -Fxq 'AT ONBATT * START-TIMER deadline 5' $base/etc/upssched.conf
+  cp $base/etc/client.conf $top/client
+  sed 's/^UPS=.*/UPS=other@127.0.0.1/' $top/client > $base/etc/client.conf
+  run arm </dev/null; expect "mismatched monitor blocks arming" says "endpoints do not match"
+  cp $top/client $base/etc/client.conf
+  print nope | $setup arm > $top/out 2>&1; expect "arm needs confirmation" says "nothing was changed"
+  print "SHUT DOWN" | $setup arm > $top/out 2>&1; expect "arms a desktop" says "ARMED. Undo"
+  run status; expect "status shows armed" says "Mode:      ARMED"
+  expect "armed timer is five seconds" says "Countdown: 5 seconds"
+  run test-log; expect "test refuses armed mode" says "requires log-only mode"
+  expect "no shutdown command executed" [ ! -e $top/pretended ]
+  run test-shutdown; expect "no ambiguous test command" says "unknown command"
+  run log-only; expect "back to log-only" says "LOG-ONLY. This Mac"
+  print hello > $base/unrelated; run uninstall; expect "unrelated file is reported" says "did not create"; expect "unrelated file is kept" [ -e $base/unrelated ]
+}
+t_uninstall() { name=uninstall; new uninstall $me; install
+  expect "sleep untouched by default" [ "$(<$top/sleep)" = 10 ]
+  expect "no restoration scheduled" [ ! -e $base/etc/previous-sleep ]
+  expect "saved endpoint" grep -Fxq "UPS=$UPS_NAME" $base/etc/client.conf
+  expect "endpoint in monitor" grep -Fq "MONITOR $UPS_NAME " $base/etc/upsmon.conf
+  run status; expect "reads installed endpoint" says "$UPS_NAME"
+  run uninstall; expect "removes" says "Removed."; expect "leaves nothing" clean }
+t_laptop() { name=laptop; new laptop $me; print '"BatteryInstalled" = Yes' > $top/fault/laptop; install; expect "installs" says "Installed in LOG-ONLY"; expect "sleep unchanged" [ "$(<$top/sleep)" = 10 ]
+  print "SHUT DOWN" | $setup arm > $top/out 2>&1; expect "refuses to arm" says "this is a laptop"; run uninstall; expect "leaves nothing" clean }
+t_config() {
+  name=config; new config $me; install; local c=$base/etc/upsmon.conf; cp -p $c $top/good; local try
+  for try in "s|^SHUTDOWNCMD.*|SHUTDOWNCMD \"/usr/bin/true\"|" "/^SHUTDOWNCMD/d" "s|^\(SHUTDOWNCMD.*\)|\1 # x|" "s|^RUN_AS_USER.*|RUN_AS_USER root|"; do
+    sed "$try" $top/good > $c; run test-log; expect "unknown config sends nothing ($try)" says "nothing was sent"; done
+  { cat $top/good; print "SHUTDOWNCMD \"$top/pretend-shutdown\"" } > $c; run test-log; expect "two commands send nothing" says "nothing was sent"
+  { cat $top/good; print "# changed" } > $c; run test-log; expect "service with an older config sends nothing" says "does not match"
+  print "#!/bin/sh" > $base/log-only.new; cat $top/good > $c; cp $base/log-only $top/script; cat $base/log-only.new > $base/log-only; run test-log; expect "changed log-only command sends nothing" says "nothing was sent"
+  cat $top/script > $base/log-only; print "2026-01-01 LOG-ONLY: this Mac would shut down here" > $base/log/log-only.log
+  /usr/bin/pkill -STOP -f "^$base/nut/sbin/upsmon"; run test-log; expect "old log line is not a pass" says "did not run within"; /usr/bin/pkill -CONT -f "^$base/nut/sbin/upsmon"
+  sed "/^SHUTDOWNCMD/d" $top/good > $c; run log-only; expect "log-only with unknown config stays stopped" says "stays stopped"; expect "nothing keeps running" gone
+  rm $base/log-only.new; run uninstall; expect "leaves nothing" clean
+}
+t_identity() {
+  name=identity; new identity $me; install; local u=$top/ds/Users/$me; local g=$(<$u/GeneratedUID)
+  print 'Different Name' > $u/RealName
+  run test-log; expect "unexpected name blocks test" says "unexpected RealName"
+  print "$me" > $u/RealName
+  print "$me" > $top/ds/Groups/$me/RealName
+  run arm </dev/null; expect "group label required" says "in Groups has an unexpected RealName"
+  print 'macOS NUT Shutdown' > $top/ds/Groups/$me/RealName
+  print /bin/zsh > $u/UserShell
+  run test-log; expect "locked shell required" says "unexpected UserShell"
+  print /usr/bin/false > $u/UserShell
+  print 0 > $u/IsHidden; run uninstall; expect "visible account blocks removal" says "unexpected IsHidden"; print 1 > $u/IsHidden
+  uuidgen > $u/GeneratedUID; run uninstall; expect "another account of that name is kept" says "nothing was changed"; expect "service still there" [ -e $top/launchd/local.ups-client ]; print $g > $u/GeneratedUID
+  mkdir $top/ds/Users/other; print 450 > $top/ds/Users/other/UniqueID; run uninstall; expect "shared ID stops removal" says "not used by"; expect "nothing was signalled" [ ! -e $top/pkill.log ]; rm -r $top/ds/Users/other
+  print "/Users UniqueID" > $top/fault/dscl; run uninstall; expect "unreadable list stops removal" says "could not be read"; : > $top/fault/dscl
+  print x >> $top/Library/LaunchDaemons/local.ups-client.plist; run uninstall; expect "changed service file stops removal" says "not as installed"; expect "account kept" [ -e $u ]
+  sed -i '' '$d' $top/Library/LaunchDaemons/local.ups-client.plist
+  : > $top/fault/process; run uninstall; expect "remaining process blocks removal" says "still running"; expect "account kept" [ -e $u ]; expect "no false claim" silent "Removed."; rm $top/fault/process
+  print -r -- "-delete /Users" > $top/fault/dscl; run uninstall; expect "failed deletion is reported" says "could not be removed"; expect "no false claim" silent "Removed."; : > $top/fault/dscl
+  run uninstall; expect "repeating it finishes" says "Removed."; expect "leaves nothing" clean
+}
+t_refusals() {
+  refuses user-lookup-error dscl "-read /Users" "could not be looked up" & refuses group-lookup-error dscl "-read /Groups" "could not be looked up" & refuses launchd-error launchctl "print" "could not be asked" & wait
+  name=foreign-account; new foreign-account; mkdir $top/ds/Users/_upsclient; print Other > $top/ds/Users/_upsclient/RealName; install; expect "stops" says "already exists"; expect "keeps it" [ "$(<$top/ds/Users/_upsclient/RealName)" = Other ]
+  name=foreign-plist; new foreign-plist; print mine > $top/Library/LaunchDaemons/local.ups-client.plist; install; expect "stops" says "already exists"; expect "keeps it" [ "$(<$top/Library/LaunchDaemons/local.ups-client.plist)" = mine ]
+  name=foreign-label; new foreign-label; mkdir $top/launchd; print 1 > $top/launchd/local.ups-client; install; expect "stops" says "already loaded"; expect "changes nothing" untouched
+  name=nothing; new nothing; run uninstall; expect "says nothing is installed" says "nothing is installed"
+}
+t_late() {
+  for k in Users Groups; do
+    name=late-$k; new $name; print $k > $top/fault/late; install
+    expect "stops before claiming a new record" says "appeared or could not be checked"
+    expect "foreign record remains" [ -d $top/ds/$k/_upsclient ]
+    expect "no installation left" [ ! -e $base ]
+  done
+  name=late-agent; new $name; print Agent > $top/fault/late; install
+  expect "refuses to overwrite a new agent" says "could not publish"
+  expect "keeps the existing agent" grep -qxF foreign "$top/Library/LaunchAgents/local.ups-window.plist"
+  expect "undo removes the daemon" [ ! -e "$top/Library/LaunchDaemons/local.ups-client.plist" ]
+  expect "undo removes installation" [ ! -e $base ]
+}
+t_undo_a() { undoes users-list-fails dscl "-list /Users" & undoes groups-list-fails dscl "-list /Groups" & undoes users-list-partial partial /Users & undoes groups-list-partial partial /Groups & undoes id-check-fails pgrep x & wait }
+t_undo_b() { undoes group-create dscl "-create /Groups/_upsclient$" & undoes user-create dscl "-create /Users/_upsclient$" & undoes group-label dscl "-create /Groups/_upsclient RealName" & undoes user-label dscl "-create /Users/_upsclient RealName" & undoes user-id dscl "-create /Users/_upsclient UniqueID" & wait }
+t_undo_c() { undoes chown-fails chown x & undoes sleep-fails pmset x & undoes service-fails launchctl "bootstrap system" & undoes window-fails launchctl "bootstrap gui" $me & wait
+  name=undo-fails; new undo-fails; print -r -- "-create /Users/_upsclient UniqueID|-delete /Users" > $top/fault/dscl; install; expect "a failed undo is reported" says "still there"; expect "no false claim" silent "Undone."; expect "identity kept" [ -s $base/etc/account ] }
+t_ids() { name=ids; new ids $me; mkdir $top/ds/Users/a $top/ds/Groups/b; print 450 > $top/ds/Users/a/UniqueID; print 451 > $top/ds/Groups/b/PrimaryGroupID; install; expect "skips used IDs" says "(ID 452)"; run uninstall; expect "removes" says "Removed." }
+t_window() {
+  name=window; top=$work/window; mkdir -p $top/state; local d
+  print "#!/bin/sh\necho shown >> $top/out" > $top/dialog; chmod 755 $top/dialog; : > $top/out
+  UPS_STATE_DIR=$top/state DIALOG=$top/dialog $here/../ups-window 2>/dev/null & local w=$!
+  for d in 'a[$(touch '$top'/pwned)]' '99999999999' '-5' '1+1' ''; do print -r -- "state=onbatt\ndeadline=$d" > $top/state/state; sleep 1.3; done
+  expect "bad timestamps show nothing" [ ! -s $top/out ]; expect "bad timestamps run nothing" [ ! -e $top/pwned ]
+  print 'x[$(touch '$top'/pwned)]' > $top/state/charge; print "state=onbatt\ndeadline=$(( $(date +%s) + 90 ))" > $top/state/state; sleep 2.5; expect "a valid one is shown" says shown; expect "bad battery level runs nothing" [ ! -e $top/pwned ]; kill $w
+}
+
+UPS_TEST_DIR=$work/sim UPS_TEST_PORT=13599 $here/rehearse start 300 || exit 1
+/usr/bin/pkill -F $work/sim/upsmon.pid || exit 1
+tests=(${(ok)functions[(I)t_*]}); [[ $# -gt 0 ]] && tests=($@)
+for t in $tests; do ( $t > $work/$t.result 2>&1 ) & done; wait
+UPS_TEST_DIR=$work/sim UPS_TEST_PORT=13599 $here/rehearse stop > /dev/null 2>&1
+for t in $tests; do cat $work/$t.result; done
+for d in $work/*/launchd; do mv $d $d.done; done; /usr/bin/pkill -f "^$work/"; sleep 1.5
+/usr/bin/pgrep -fl "$work/" && print "FAIL  leftovers: test processes are still running" >> $work/t_leftovers.result
+print "$(cat $work/t_*.result | grep -c '^ok') passed, $(cat $work/t_*.result | grep -c '^FAIL') failed"
+if grep -q '^FAIL' $work/t_*.result; then exit 1; fi

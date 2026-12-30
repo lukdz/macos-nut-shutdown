@@ -1,0 +1,91 @@
+#!/bin/sh
+# Called by upssched. Keeps the outage state that ups-window shows and makes the
+# final decision when the deadline timer expires. Never runs a shutdown itself:
+# it asks upsmon, which runs SHUTDOWNCMD from upsmon.conf.
+# Runs as _upsclient and writes only to UPS_STATE_DIR. Also needs UPS_CLIENT_DIR (configuration).
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+: "${UPS_CLIENT_DIR:?}" "${UPS_STATE_DIR:?}"
+. "$UPS_CLIENT_DIR/client.conf" # UPS, NUT_PREFIX
+state="$UPS_STATE_DIR/state"
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$UPS_STATE_DIR/events.log"; }
+read_var() { "$NUT_PREFIX/bin/upsc" -W 4 "$UPS" "$1" 2>/dev/null; }
+field() { # state from before the last service start does not count
+  [ -n "${UPS_STARTED:-}" ] && [ "$state" -ot "$UPS_STARTED" ] && return
+  sed -n "s/^$1=//p" "$state" 2>/dev/null
+}
+save() { # state deadline
+  printf 'state=%s\ndeadline=%s\n' "$1" "$2" > "$state.$$" && chmod 644 "$state.$$" && mv "$state.$$" "$state"
+}
+on_battery() { case " $1 " in *" OB "*) return 0 ;; esac; return 1; }
+on_mains() { case " $1 " in *" OL "*) return 0 ;; esac; return 1; }
+shut_down() {
+  log "SHUTDOWN requested: $1"
+  save shutdown "$(date +%s)"
+  "$NUT_PREFIX/sbin/upsmon" -c fsd >/dev/null 2>&1 || log "ERROR upsmon did not accept the request"
+}
+
+case "$1" in
+  onbatt)
+    seconds=$(awk '$1 == "AT" && $4 == "START-TIMER" && $5 == "deadline" { print $6 }' "$UPS_CLIENT_DIR/upssched.conf")
+    deadline=$(($(date +%s) + seconds))
+    save onbatt "$deadline"
+    log "ON BATTERY, deadline in ${seconds}s"
+    # Refresh the battery level for the window until this outage ends.
+    (
+      while [ "$(field deadline)" = "$deadline" ] && [ "$(field state)" != online ]; do
+        read_var battery.charge > "$UPS_STATE_DIR/charge.new" && mv "$UPS_STATE_DIR/charge.new" "$UPS_STATE_DIR/charge"
+        sleep 5
+      done
+    ) </dev/null >/dev/null 2>&1 &
+    ;;
+  online)
+    save online 0
+    log "ON MAINS, shutdown cancelled"
+    ;;
+  lowbatt)
+    save lowbatt "$(date +%s)"
+    log "LOW BATTERY, upsmon shuts down now"
+    ;;
+  commbad)
+    if [ "$(field state)" = onbatt ]; then
+      save lost "$(field deadline)"
+      log "CONTACT LOST on battery, upsmon shuts down after DEADTIME"
+    else
+      save unknown 0
+      log "CONTACT LOST on mains, no shutdown"
+    fi
+    ;;
+  commok)
+    log "CONTACT BACK"
+    status=$(read_var ups.status)
+    if on_battery "$status"; then
+      [ "$(field state)" = lost ] && save onbatt "$(field deadline)"
+    elif on_mains "$status"; then
+      save online 0
+    fi
+    ;;
+  deadline)
+    # Mains may have returned between two upsmon polls or while the Mac slept.
+    status=$(read_var ups.status)
+    if ! on_mains "$status"; then
+      shut_down "deadline reached, status '${status:-no contact}'"
+      exit 0
+    fi
+    log "DEADLINE reached but mains is back, not shutting down"
+    old=$(field deadline)
+    # If mains failed again before upsmon noticed, no new timer would start.
+    (
+      sleep 12
+      if [ "$(field deadline)" = "$old" ]; then
+        status=$(read_var ups.status)
+        if on_mains "$status"; then save online 0; else shut_down "mains lost again after the deadline"; fi
+      fi
+    ) </dev/null >/dev/null 2>&1 &
+    ;;
+  shutdown)
+    save shutdown "$(date +%s)"
+    log "UPSMON is running its shutdown command"
+    ;;
+  *) log "unknown event $1" ;;
+esac

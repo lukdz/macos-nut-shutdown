@@ -1,0 +1,37 @@
+#!/bin/sh
+# Started by launchd as root. upsmon drops to RUN_AS_USER (_upsclient) by itself, refuses
+# to start if that account is missing, and keeps only a small root parent for the shutdown.
+# Root writes only to pid/ and log/, which only root can change. state/ belongs to
+# _upsclient, so root must never write, chmod or chown anything in it.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+base=/Library/UPSClient
+[ "$(id -u)" -ne 0 ] && [ -n "${UPS_BASE:-}" ] && base=$UPS_BASE # tests without sudo only
+conf="$base/etc/upsmon.conf"
+[ "$(grep -c '^[[:space:]]*SHUTDOWNCMD' "$conf")" = 1 ] || { echo "upsmon.conf needs exactly one SHUTDOWNCMD, not starting"; exit 1; }
+export NUT_CONFPATH="$base/etc" NUT_STATEPATH="$base/state" NUT_PIDPATH="$base/pid" NUT_ALTPIDPATH="$base/pid"
+export UPS_CLIENT_DIR="$base/etc" UPS_STATE_DIR="$base/state" UPS_STARTED="$base/log/started"
+# The private PID directory survives reboot. A PID from an earlier boot may
+# belong to an unrelated process now. Never signal that process.
+pidfile="$NUT_PIDPATH/upsmon.pid"
+if [ -e "$pidfile" ] || [ -L "$pidfile" ]; then
+  if [ -L "$NUT_PIDPATH" ] || [ -L "$pidfile" ] || [ ! -f "$pidfile" ]; then
+    echo "Unexpected upsmon PID path, refusing to start" >&2
+    exit 1
+  fi
+  boot=$(sysctl -n kern.boottime | sed -n 's/^{ sec = \([0-9][0-9]*\),.*/\1/p')
+  written=$(stat -f %m "$pidfile") || exit 1
+  # Leave current-boot records and uncertain timestamps to NUT's own check.
+  if [ -n "$boot" ] && [ "$written" -lt "$boot" ]; then
+    processes=$(ps -axww -o args=) || exit 1
+    printf '%s\n' "$processes" | awk -v exe="$base/nut/sbin/upsmon" '
+      $1 == exe { found = 1 } END { exit (NR == 0 || found) }' || exit 1
+    rm "$pidfile" || exit 1
+    echo "Removed upsmon PID record from a previous boot"
+  fi
+fi
+# State older than this file is from before this start and is ignored.
+: > "$UPS_STARTED" || exit 1
+# Which configuration this process really loaded. exec below keeps the process ID.
+{ echo "pid=$$"; echo "conf=$(shasum -a 256 "$conf" | cut -d' ' -f1)"
+  sed -n 's/^SHUTDOWNCMD "\(.*\)"$/shutdown=\1/p' "$conf"; } > "$base/log/loaded" || exit 1
+exec "$base/nut/sbin/upsmon" -FF
