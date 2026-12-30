@@ -5,6 +5,7 @@
 #   ./setup status                   show the active mode and UPS status
 #   sudo ./setup test-log            verify the log-only action (never armed)
 #   sudo ./setup countdown <seconds> change the countdown
+#   sudo ./setup update-window [undo] replace only the warning window
 #   sudo ./setup arm                 enable real shutdowns on a desktop
 #   sudo ./setup log-only            disable real shutdowns
 #   sudo ./setup uninstall           remove the client
@@ -435,6 +436,30 @@ control() {
   account_load || die "the installation record is not valid."
   account_matches Users && account_matches Groups || die "unexpected service account."
 }
+window_pid() { launchctl print $1 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }' }
+update_window() { # The window only displays the state, so the shutdown service, its mode and its settings stay as they are.
+  control; load_endpoint
+  local dst=$base/ups-window old=$base/etc/ups-window.previous src=$here/ups-window window=$(window_target) tmp pid new i f
+  case ${1:-} in '') ;; undo) src=$old; [[ -f $old && ! -L $old ]] || die "there is no earlier window to restore." ;; *) die "use update-window or update-window undo." ;; esac
+  for f in $src $dst; do
+    [[ -f $f && ! -L $f ]] && grep -qxF "# Runs in the logged-in user's session. Shows the state written by ups-event with" $f || die "$f is not a window this script knows. Nothing was changed."
+  done
+  cmp -s $src $dst && { say "The window is already up to date."; return }
+  [[ " $(ups_status $base/nut/bin/upsc) " == *" OL "* ]] || die "the UPS must answer and be on mains power. Nothing was changed."
+  tmp=$(mktemp "$base/tmp.window.XXXXXXXX") || die "could not stage the window."
+  if ! { cat $src > $tmp && chmod 755 $tmp && cmp -s $src $tmp && /bin/zsh -n $tmp &&
+         { [[ ${1:-} == undo ]] || cp $dst $old } && mv -f $tmp $dst }; then
+    rm -f $tmp; die "could not update the window."
+  fi
+  cmp -s $src $dst || die "could not verify the window."
+  loaded $window
+  if [[ $REPLY == present ]]; then
+    pid=$(window_pid $window); launchctl kickstart -k $window >/dev/null 2>&1
+    for i in {1..20}; do new=$(window_pid $window); [[ $new == <1-> && $new != $pid ]] && break; new=; sleep .5; done
+    [[ -n $new ]] || die "the window file was updated, but the window did not restart. Log out and in again."
+  fi
+  say "The window was $([[ ${1:-} == undo ]] && print restored || print updated). The shutdown service was not touched."; run_status
+}
 arm_ready() {
   local s
   running_in log-only || die "the service is not running in verified log-only mode."
@@ -491,10 +516,11 @@ case ${1:-} in
   install) shift; install_all "$@" ;;
   status) run_status ;;
   countdown) countdown "${2:-}" ;;
+  update-window) update_window "${2:-}" ;;
   arm) arm ;;
   log-only) log_only ;;
   test-log) test_log ;;
   uninstall) uninstall ;;
-  help|--help|'') sed -n '2,10p' "$0" ;;
+  help|--help|'') sed -n '2,11p' "$0" ;;
   *) die "unknown command. See ./setup help" ;;
 esac

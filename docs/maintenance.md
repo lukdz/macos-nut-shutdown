@@ -23,7 +23,9 @@ Run `./setup status` for recent events and `sudo ./setup status` to compare the 
 
 ## Update or remove
 
-The installed copies do not track package upgrades. To refresh them, rotate credentials or change the address, record the endpoint, timer and sleep preference. Keep the password in a password manager. On stable mains switch to log-only, verify the mode, then run `sudo ./setup uninstall`. This also restores the recorded AC sleep timer if you opted into changing it.
+To replace only the warning window, pull the latest version and run `sudo ./setup update-window` on stable mains. It works in log-only and armed mode and leaves the shutdown service, countdown and password alone. `sudo ./setup update-window undo` restores the earlier window.
+
+The installed copies do not track package upgrades. To refresh the rest, rotate credentials or change the address, record the endpoint, timer and sleep preference. Keep the password in a password manager. On stable mains switch to log-only, verify the mode, then run `sudo ./setup uninstall`. This also restores the recorded AC sleep timer if you opted into changing it.
 
 Resolve any reported cleanup failure before installing again. Install from a trusted checkout and repeat the log-only checks before arming. There is a gap in monitoring while the client is removed.
 
