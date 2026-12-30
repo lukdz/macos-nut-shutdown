@@ -26,7 +26,7 @@ show() { # icon colour title message [extra options]
 }
 battery() {
   local c; [[ -f $UPS_STATE_DIR/charge ]] && c=$(head -c 16 $UPS_STATE_DIR/charge 2>/dev/null)
-  [[ ${c:-} =~ '^[0-9]{1,3}(\.[0-9]{1,4})?$' ]] && print "UPS battery: ${c%%.*}%" || print "UPS battery: unknown"
+  [[ ${c:-} =~ '^[0-9]{1,3}(\.[0-9]{1,4})?$' ]] && print "UPS battery: **${c%%.*}%**" || print "UPS battery: unknown"
 }
 countdown_text() {
   local -i s=$(( deadline - EPOCHSECONDS )); (( s < 0 )) && s=0
