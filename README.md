@@ -4,7 +4,7 @@ A power-cut warning and optional automatic shutdown for Apple silicon Macs conne
 
 **Beta · Starts in log-only mode.** Try a simulated outage without a UPS or administrator access. Real shutdowns require a desktop Mac and explicit confirmation.
 
-<img src="docs/demo.gif" width="720" alt="Illustrated preview of a test countdown followed by cancellation when mains power returns">
+<img src="docs/demo.gif" width="720" alt="Illustrated preview of a power-cut countdown followed by cancellation when mains power returns">
 
 Illustrated preview of the [battery warning](docs/on-battery.png) and [power restored notice](docs/power-restored.png). The actual windows use [swiftDialog](https://github.com/swiftDialog/swiftDialog).
 
