@@ -1,7 +1,7 @@
 #!/bin/zsh -f
 # Runs in the logged-in user's session. Shows the state written by ups-event with
 # swiftDialog. Display only: closing it or losing it never affects the shutdown.
-# Needs UPS_STATE_DIR. DIALOG is the swiftDialog binary. UPS_TEST=1 labels a rehearsal.
+# Needs UPS_STATE_DIR. DIALOG is the swiftDialog binary. UPS_TEST=1 marks a rehearsal.
 : ${UPS_STATE_DIR:?} ${DIALOG:?}
 zmodload zsh/datetime
 typeset -i deadline=0 pid=0 reminded=999999 left=0 unknown_since=0 unknown_shown=0
@@ -9,17 +9,21 @@ state= shown=
 cmd=$(mktemp -t ups-window) || exit 1
 trap 'exit 0' TERM INT
 trap close EXIT
-# The label appears only if the running service itself reported the log-only command.
-test_note() {
-  [[ -n ${UPS_TEST:-} ]] || { [[ -n ${UPS_LOADED:-} ]] && grep -qxF "shutdown=$UPS_LOG_ONLY" $UPS_LOADED 2>/dev/null } || return 0
-  print '<br><br>**TEST: this Mac will not shut down.**'
+# test: a simulated outage. off: the running service itself reported the log-only command. on: anything else.
+mode() {
+  if [[ -n ${UPS_TEST:-} ]]; then print test
+  elif [[ -n ${UPS_LOADED:-} ]] && grep -qxF "shutdown=$UPS_LOG_ONLY" $UPS_LOADED 2>/dev/null; then print off
+  else print on; fi
 }
+save_now='**Save your work now.**'
+test_end="<br><br>**This test won't shut down your Mac.**"
+off_note() { print -r -- "<br><br>Automatic shutdown is off.<br>If on, this Mac $1" }
 
 close() { (( pid )) && kill $pid 2>/dev/null; pid=0 }
 # --timer only closes the window. Its bar is hidden because it looks like a second countdown.
 show() { # icon colour title message [extra options]
   close; : > $cmd
-  $DIALOG --title "$3" --message "$4$(test_note)" --icon "SF=$1,colour=$2" --commandfile $cmd \
+  $DIALOG --title "$([[ $(mode) == test ]] && print 'TEST: ')$3" --message "$4" --icon "SF=$1,colour=$2" --commandfile $cmd \
     --width 560 --height 300 --messagefont size=17 --position top --hidetimerbar \
     "${@:5}" --moveable --ontop --hidedefaultkeyboardaction >/dev/null 2>&1 &
   pid=$!
@@ -28,20 +32,35 @@ battery() {
   local c; [[ -f $UPS_STATE_DIR/charge ]] && c=$(head -c 16 $UPS_STATE_DIR/charge 2>/dev/null)
   [[ ${c:-} =~ '^[0-9]{1,3}(\.[0-9]{1,4})?$' ]] && print "UPS battery: **${c%%.*}%**" || print "UPS battery: unknown"
 }
+# With automatic shutdown on, the countdown comes first. With it off, the UPS comes first in every window.
 countdown_text() {
   local -i s=$(( deadline - EPOCHSECONDS )); (( s < 0 )) && s=0
   # The changing number ends its line, so its width never moves other text.
-  print -r -- "This Mac shuts down in **$(( s / 60 )):${(l:2::0:)$(( s % 60 ))}**<br>unless power returns.<br><br>$(battery)"
+  local time="**$(( s / 60 )):${(l:2::0:)$(( s % 60 ))}**"
+  case $(mode) in
+    off) print -r -- "$(battery)$(off_note "would shut down in $time")" ;;
+    test) print -r -- "This Mac would shut down in $time<br>unless power returns.<br><br>$(battery)$test_end" ;;
+    *) print -r -- "This Mac shuts down in $time<br>unless power returns.<br><br>$(battery)" ;;
+  esac
 }
 countdown() {
-  show bolt.slash.fill red "Power cut: save your work" "$(countdown_text)" --timer $left --button1text Hide
+  local title="Power cut: save your work"; [[ $(mode) == test ]] && title="Power cut"
+  # With automatic shutdown off, the window stays until power returns.
+  if [[ $(mode) == off ]]; then show bolt.slash.fill red $title "$(countdown_text)" --button1text Hide
+  else show bolt.slash.fill red $title "$(countdown_text)" --timer $left --button1text Hide; fi
 }
+still_out_text() { print -r -- "$(battery)$(off_note "would shut down now.")" }
+by_mode() { case $(mode) in off) print -r -- "$1" ;; test) print -r -- "$2$test_end" ;; *) print -r -- "$3" ;; esac }
 
 while true; do
   new= newdeadline=0
   [[ -f $UPS_STATE_DIR/state && -r $UPS_STATE_DIR/state ]] || { sleep 1; continue }
   # Left over from before the service last started, for example before a shutdown.
-  [[ -n ${UPS_STARTED:-} && $UPS_STATE_DIR/state -ot $UPS_STARTED ]] && { sleep 1; continue }
+  if [[ -n ${UPS_STARTED:-} && $UPS_STATE_DIR/state -ot $UPS_STARTED ]]; then
+    # The restarted service reports an outage that is still going on. Otherwise the window is out of date.
+    [[ -n $shown ]] && (( EPOCHSECONDS - $(stat -f %m $UPS_STARTED) > 60 )) && { close; shown= }
+    sleep 1; continue
+  fi
   while IFS== read -r key value; do
     case $key in state) new=$value ;; deadline) newdeadline=$value ;; esac
   done 2>/dev/null < <(head -c 200 $UPS_STATE_DIR/state)
@@ -59,18 +78,33 @@ while true; do
         fi ;;
       online)
         case $previous in
-          onbatt|lost|lowbatt|shutdown) show bolt.fill green "Power is back" "The shutdown is cancelled. You can keep working." --timer 20 --button1text OK ;;
-          unknown) (( unknown_shown )) && show checkmark.circle.fill green "UPS contact is back" "Power is fine and this Mac is protected again." --timer 20 --button1text OK ;;
+          shutdown|lowbatt)
+            # Once a real shutdown has begun, returning power no longer cancels it.
+            [[ $(mode) == on ]] || show bolt.fill green "Power is back" "$(by_mode "You can keep working." "The simulated power cut is over." "")" --timer 20 --button1text OK ;;
+          onbatt|lost) show bolt.fill green "Power is back" "$(by_mode "You can keep working." "The shutdown would be cancelled." "The shutdown is cancelled.<br>You can keep working.")" --timer 20 --button1text OK ;;
+          unknown) (( unknown_shown )) && show checkmark.circle.fill green "UPS contact is back" "$(by_mode "Mains power is on." "Simulated mains power is on." "Mains power is on.")" --timer 20 --button1text OK ;;
         esac ;;
-      lost) show exclamationmark.triangle.fill red "Lost contact with the UPS during a power cut" "This Mac shuts down in a few seconds to be safe. **Save now.**" --button1text Hide ;;
+      lost) show exclamationmark.triangle.fill red "Power cut: UPS contact lost" "$(by_mode \
+        "Mains power was out at the last check.<br>$save_now$(off_note "could shut down within seconds.")" \
+        "This Mac could shut down within seconds." \
+        "This Mac may shut down within seconds.<br>$save_now<br><br>Mains power was out at the last check.")" --button1text Hide ;;
       unknown) close; unknown_since=EPOCHSECONDS unknown_shown=0 ;; # short gaps are not worth a window
-      lowbatt) show battery.0percent red "UPS battery almost empty" "This Mac is shutting down now. **Save now.**" --button1text Hide ;;
-      shutdown) show power red "Shutting down now" "The power is still out and the time is up." --button1text Hide ;;
+      lowbatt) show battery.0percent red "UPS battery low" "$(by_mode \
+        "The UPS may switch off at any moment.<br>$save_now$(off_note "would shut down now.")" \
+        "This Mac would shut down now." \
+        "This Mac is shutting down now.<br>$save_now")" --button1text Hide ;;
+      shutdown)
+        if [[ $(mode) == off ]]; then
+          show bolt.slash.fill red "Power is still out" "$(still_out_text)" --button1text Hide
+        else show power red "Shutting down now" "$(by_mode "" "This Mac would shut down now." $save_now)" --button1text Hide; fi ;;
     esac
   elif [[ $new == unknown ]]; then
     if (( ! unknown_shown && EPOCHSECONDS - unknown_since >= ${UPS_UNKNOWN_DELAY:-60} )); then
       unknown_shown=1
-      show questionmark.circle.fill orange "UPS status unknown" "This Mac can't reach the UPS monitor, so it is not protected right now. Power was fine at the last check and nothing will shut down." --button1text OK
+      show questionmark.circle.fill orange "UPS status unknown" "$(by_mode \
+        "Mains power was on at the last check.<br><br>This Mac can't reach the UPS monitor, so it may miss a power cut." \
+        "The simulated UPS isn't responding." \
+        "This Mac can't reach the UPS monitor, so it won't react to a power cut.<br><br>Mains power was on at the last check.")" --button1text OK
     fi
   elif [[ $new == onbatt ]]; then
     left=$(( deadline - EPOCHSECONDS ))
@@ -79,7 +113,9 @@ while true; do
         reminded=$mark; countdown; afplay /System/Library/Sounds/Sosumi.aiff &
       fi
     done
-    (( pid )) && kill -0 $pid 2>/dev/null && print -r -- "message: $(countdown_text)$(test_note)" >> $cmd
+    (( pid )) && kill -0 $pid 2>/dev/null && print -r -- "message: $(countdown_text)" >> $cmd
+  elif [[ $new == shutdown && $(mode) == off ]]; then
+    (( pid )) && kill -0 $pid 2>/dev/null && print -r -- "message: $(still_out_text)" >> $cmd
   fi
   sleep 1
 done

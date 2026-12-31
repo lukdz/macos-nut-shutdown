@@ -7,6 +7,7 @@ Start with the [setup guide](../README.md). Run setup commands from the same tru
 - The [installer](../setup) copies NUT and its libraries into `/Library/UPSClient`, rewrites library paths and signs the copies locally. It checks the swiftDialog 3.1.1 disk image against a pinned SHA-256 digest and checks the app signature and developer team. Installation trusts the checkout and package files at install time.
 - The system LaunchDaemon `local.ups-client` runs the [launcher](../upsmon-service). NUT keeps a root parent for its shutdown command and runs the monitoring worker under a dedicated hidden account, `_upsclient`. The generated `etc/upsmon.conf` contains a password and is readable only by root. Never post it in issues.
 - The [scheduler](../upssched.conf) calls the [event handler](../ups-event) to maintain the outage state. The [window agent](../ups-window) runs in the graphical session as `local.ups-window`. It reads that state independently. Closing the window does not acknowledge the outage or postpone shutdown.
+- In log-only mode the event script does not ask NUT to shut down at the deadline, because NUT would exit, restart and begin a new countdown in the same outage. It writes `LOG-ONLY` to `state/events.log` and keeps the window current until power returns. Low battery and lost contact still run the log-only command and restart the monitor.
 - The worker writes events in `state/`. Only root writes the service logs and PID records. The launcher checks for an obsolete PID file from a previous boot so that reuse of the same process number does not block startup.
 
 ## Diagnose an installation
@@ -23,7 +24,7 @@ Run `./setup status` for recent events and `sudo ./setup status` to compare the 
 
 ## Update or remove
 
-To replace only the warning window, pull the latest version and run `sudo ./setup update-window` on stable mains. It works in log-only and armed mode and leaves the shutdown service, countdown and password alone. `sudo ./setup update-window undo` restores the earlier window.
+To replace the warning window and the event script, pull the latest version and run `sudo ./setup update` on stable mains. It works in log-only and armed mode. The shutdown service keeps running with the same countdown and password. `sudo ./setup update undo` restores the earlier versions.
 
 The installed copies do not track package upgrades. To refresh the rest, rotate credentials or change the address, record the endpoint, timer and sleep preference. Keep the password in a password manager. On stable mains switch to log-only, verify the mode, then run `sudo ./setup uninstall`. This also restores the recorded AC sleep timer if you opted into changing it.
 
@@ -31,10 +32,11 @@ Resolve any reported cleanup failure before installing again. Install from a tru
 
 ## Reproduce the tests
 
-Use Homebrew NUT for the dummy server. Run the tests without sudo from the repository root. The [outage test](../test/outages) uses port 13598, the [window demo](../test/rehearse) uses 13493, and the [installer tests](../test/setup-tests) use 13599 on loopback. Keep these ports free.
+Use Homebrew NUT for the dummy server. Run the tests without sudo from the repository root. The [outage test](../test/outages) uses port 13598, the [window demo](../test/rehearse) uses 13493, the [log-only test](../test/log-only) uses 13611–13615, and the [installer tests](../test/setup-tests) use 13599 on loopback. Keep these ports free.
 
 ```sh
 ./test/outages
+./test/log-only
 UPS_DIALOG_DMG="$HOME/Downloads/swiftDialog-3.1.1-5000.dmg" ./test/setup-tests
 ```
 

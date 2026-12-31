@@ -1,0 +1,72 @@
+#!/bin/zsh -f
+# Exercise automatic shutdown switched off, with real NUT, a simulated UPS and a stand-in for
+# launchd that restarts upsmon when it exits. A stand-in dialog records every window.
+#   test/log-only [timer lowbatt contact restart armed]   (all at once, under a minute)
+set -u
+(( EUID )) || { print "Refusing to run as root."; exit 1 }
+here=${0:A:h}; nut=/opt/homebrew/opt/nut
+if [[ ${1:-} != --one ]]; then
+  cases=($@); (( $#cases )) || cases=(timer lowbatt contact restart armed)
+  tmp=$(mktemp -d /private/tmp/ups-log-only.XXXXXX); n=0
+  for c in $cases; do (( n += 1 )); $0 --one $c $tmp/$c $(( 13610 + n )) > $tmp/$c.out 2>&1 & done; wait
+  for c in $cases; do cat $tmp/$c.out; done
+  print "$(cat $tmp/*.out | grep -c '^PASS') passed, $(cat $tmp/*.out | grep -c '^FAIL') failed. Logs in $tmp"
+  ! grep -qv '^PASS' $tmp/*.out; exit
+fi
+name=$2 run=$3; export UPS_TEST_DIR=$3 UPS_TEST_PORT=$4
+sim() { $here/rehearse "$@" }
+pass() { print "PASS  $name: $1" }
+fail() { print "FAIL  $name: $1"; sed 's/^/      /' $run/shown $run/state/events.log 2>/dev/null }
+until_shown() { local i; for i in {1..${3:-30}}; do (( $(grep -c -- "$1" $run/shown) >= $2 )) && return 0; sleep .5; done; return 1 }
+shows() { until_shown "$1" ${2:-1} ${3:-60} && pass "shows $1" || fail "never showed $1" }
+count() { [[ $(grep -c -- "$1" $run/shown) == $2 ]] && pass "$1 shown $2 time(s)" || fail "$1 shown $(grep -c -- "$1" $run/shown) time(s), expected $2" }
+
+sim start 8 > /dev/null || { fail "simulation did not start"; exit 1 }
+/usr/bin/pkill -F $run/state/upsmon.pid; $nut/sbin/upsmon -c stop >/dev/null 2>&1; kill $(<$run/upsmon.pid) 2>/dev/null; : > $run/upsmon.pid; sleep 1
+export NUT_CONFPATH=$run/etc NUT_STATEPATH=$run/state NUT_ALTPIDPATH=$run/state NUT_PIDPATH=$run/state
+export UPS_CLIENT_DIR=$run/etc UPS_STATE_DIR=$run/state UPS_STARTED=$run/log/started
+mkdir $run/log; : > $run/shown; : > $run/alive
+command=$run/log-only; [[ $name == armed ]] && command=$run/pretend-shutdown
+print "#!/bin/sh\necho ran >> $run/ran" > $command; chmod 700 $command
+sed -i '' "s|^SHUTDOWNCMD .*|SHUTDOWNCMD \"$command\"|" $run/etc/upsmon.conf
+# Records title and message, stays open until closed, like the real window.
+print '#!/bin/zsh -f\nwhile (( $# )); do case $1 in --title) t=$2 ;; --message) m=$2 ;; esac; shift; done\nprint -r -- "$t | $m" >> '$run'/shown\nexec sleep 100' > $run/dialog; chmod 700 $run/dialog
+service() {
+  while [[ -e $run/alive ]]; do
+    : > $UPS_STARTED; print "pid=0\nconf=0\nshutdown=$command" > $run/log/loaded
+    PATH=$run/bin:$PATH $nut/sbin/upsmon -FF >> $run/upsmon.log 2>&1 & print $! > $run/upsmon.pid; wait $!
+    [[ $name == armed ]] && break
+    sleep 2
+  done
+}
+service & keeper=$!
+UPS_LOADED=$run/log/loaded UPS_LOG_ONLY=$run/log-only UPS_UNKNOWN_DELAY=2 DIALOG=$run/dialog $run/bin/ups-window & window=$!
+finish() { rm -f $run/alive; kill $window 2>/dev/null; pkill -f "^sleep 100$" -P $window 2>/dev/null; sim stop; kill $keeper 2>/dev/null }
+trap finish EXIT
+sleep 3
+case $name in
+timer) # the reported bug: a second countdown in the same outage
+  sim set "OB DISCHRG" 86; shows "Power cut: save your work | UPS battery: .*<br><br>Automatic shutdown is off.<br>If on, this Mac would shut down in \*\*0:0"
+  shows "Power is still out | UPS battery: \*\*86%\*\*<br><br>Automatic shutdown is off.<br>If on, this Mac would shut down now."
+  sleep 14; count "Power cut: save" 1; count "Power is still out" 1
+  [[ ! -e $run/ran ]] && pass "monitor keeps running after zero" || fail "monitor exited"
+  sim set "OB DISCHRG" 71; sleep 8; [[ $(<$run/state/charge) == 71* ]] && pass "battery level stays current after zero" || fail "battery level is stale"
+  sim set "OL CHRG" 71; shows "Power is back | You can keep working.$" ;;
+lowbatt)
+  sim set "OB DISCHRG LB" 5; shows "UPS battery low | The UPS may switch off at any moment.*Automatic shutdown is off"
+  sleep 25; count "UPS battery low" 1
+  [[ $(wc -l < $run/ran) -ge 1 ]] && pass "monitor restarted" || fail "monitor did not restart"
+  [[ $(tail -1 $run/shown) == "UPS battery low"* ]] && pass "the restart brings no other window" || fail "another window appeared"
+  sim set "OB DISCHRG" 6; sleep 6; sim set "OL CHRG" 6; shows "Power is back" ;;
+contact)
+  sim set "OB DISCHRG" 80; shows "Power cut: save"; sim kill-server
+  shows "Power cut: UPS contact lost | Mains power was out at the last check.*could shut down within seconds"
+  sleep 20; count "UPS status unknown" 0; count "Power cut: UPS contact lost" 1
+  sim set "OL CHRG" 80; sim start-server; shows "Power is back" 1 80 ;;
+restart) # contact lost and regained on mains, then a window left over from before a restart
+  sim kill-server; shows "UPS status unknown | Mains power was on at the last check"; sim start-server; shows "UPS contact is back | Mains power is on.$" ;;
+armed)
+  sim set "OB DISCHRG" 90; shows "Power cut: save your work | This Mac shuts down in"; shows "Shutting down now | \*\*Save your work now.\*\*$"
+  sleep 7; [[ -s $run/ran ]] && pass "the shutdown command ran" || fail "the shutdown command did not run"
+  print "state=online\ndeadline=0" > $run/state/state; sleep 3; count "Power is back" 0 ;;
+esac

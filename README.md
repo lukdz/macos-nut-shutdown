@@ -19,9 +19,9 @@ brew install nut
 ./test/outages
 ```
 
-Look for three passes in about a minute. The preflight check distinguishes mains from battery power. Power returns during the first countdown. In the second, NUT reaches the deadline and writes a log entry. The test uses a dummy UPS on localhost, a temporary configuration and a log-only command. It never needs the installed service.
+Look for three passes in about a minute. The preflight check distinguishes mains from battery power. Power returns during the first countdown. In the second, NUT reaches the deadline and writes a log entry. `./test/log-only` checks the windows with automatic shutdown off. Both tests use a dummy UPS on localhost, a temporary configuration and a log-only command. They never need the installed service.
 
-To see the warning windows too, put [swiftDialog 3.1.1](https://github.com/swiftDialog/swiftDialog/releases/tag/v3.1.1) in `~/Applications/Dialog.app` and run `./test/rehearse demo`. The two-minute demo shows the countdown, reminders and cancellation. If the app is elsewhere, set `DIALOG` to the full path of its `Contents/MacOS/dialogcli` executable.
+To see the warning windows too, put [swiftDialog 3.1.1](https://github.com/swiftDialog/swiftDialog/releases/tag/v3.1.1) in `~/Applications/Dialog.app` and run `./test/rehearse demo`. The two-minute demo shows the countdown, reminders and cancellation. Every title starts with `TEST:`. If the app is elsewhere, set `DIALOG` to the full path of its `Contents/MacOS/dialogcli` executable.
 
 ## Connect a real UPS
 
@@ -40,6 +40,8 @@ You need an existing NUT server with a dedicated `upsmon secondary` account. Use
    sudo ./setup install office@ups.example.net 180
    ./setup status
    ```
+
+   The client starts in log-only mode. The windows then show what automatic shutdown would do and say that it is off. After the countdown the window stays until power returns, and nothing shuts down.
 
    Sleep settings stay unchanged by default. A sleeping Mac may miss the outage. To disable automatic system sleep on AC power, append `--keep-awake` to the install command on a desktop. The display can still sleep.
 
@@ -72,7 +74,7 @@ Check the displayed server and timer before typing `SHUT DOWN`. Confirm that sta
 | Mains returns before commitment | The timer is cancelled. The deadline handler also checks for mains before acting. |
 | No online reading at the deadline | The monitor commits to shutdown, even if the server is unreachable. Recovery during the final delay cannot cancel it. |
 | Low battery, forced shutdown or lost contact while on battery | NUT can shut down early. Do not rely on the whole countdown. |
-| Lost contact while last on mains | A notice appears after a minute. Check the server and network. |
+| Lost contact while last on mains | A notice appears after a minute. The Mac cannot react to a power cut until contact returns. Check the server and network. |
 
 The monitor runs independently of the logged-in user. A restart during an outage can start a fresh countdown. Avoid restarting or reconfiguring it on battery.
 

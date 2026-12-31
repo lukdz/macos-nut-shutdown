@@ -5,7 +5,7 @@
 #   ./setup status                   show the active mode and UPS status
 #   sudo ./setup test-log            verify the log-only action (never armed)
 #   sudo ./setup countdown <seconds> change the countdown
-#   sudo ./setup update-window [undo] replace only the warning window
+#   sudo ./setup update [undo]       replace the window and event scripts
 #   sudo ./setup arm                 enable real shutdowns on a desktop
 #   sudo ./setup log-only            disable real shutdowns
 #   sudo ./setup uninstall           remove the client
@@ -437,28 +437,39 @@ control() {
   account_matches Users && account_matches Groups || die "unexpected service account."
 }
 window_pid() { launchctl print $1 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }' }
-update_window() { # The window only displays the state, so the shutdown service, its mode and its settings stay as they are.
+update_scripts() { # NUT starts ups-event for each event, so the shutdown service, its mode and its settings stay as they are.
   control; load_endpoint
-  local dst=$base/ups-window old=$base/etc/ups-window.previous src=$here/ups-window window=$(window_target) tmp pid new i f
-  case ${1:-} in '') ;; undo) src=$old; [[ -f $old && ! -L $old ]] || die "there is no earlier window to restore." ;; *) die "use update-window or update-window undo." ;; esac
-  for f in $src $dst; do
-    [[ -f $f && ! -L $f ]] && grep -qxF "# Runs in the logged-in user's session. Shows the state written by ups-event with" $f || die "$f is not a window this script knows. Nothing was changed."
+  local undo=${1:-} window=$(window_target) pid new i f src
+  local -A mark=(ups-event "# Called by upssched. Keeps the outage state that ups-window shows and makes the"
+                 ups-window "# Runs in the logged-in user's session. Shows the state written by ups-event with")
+  local -A from staged; local -i same=1
+  [[ -z $undo || $undo == undo ]] || die "use update or update undo."
+  for f in ups-event ups-window; do
+    from[$f]=$here/$f
+    [[ $undo == undo ]] && { from[$f]=$base/etc/$f.previous; [[ -f $from[$f] && ! -L $from[$f] ]] || die "there is no earlier version to restore." }
+    for src in $from[$f] $base/$f; do [[ -f $src && ! -L $src ]] && grep -qxF -- $mark[$f] $src || die "$src is not a script this installer knows. Nothing was changed."; done
+    cmp -s $from[$f] $base/$f || same=0
   done
-  cmp -s $src $dst && { say "The window is already up to date."; return }
+  (( same )) && { say "The scripts are already up to date."; return }
   [[ " $(ups_status $base/nut/bin/upsc) " == *" OL "* ]] || die "the UPS must answer and be on mains power. Nothing was changed."
-  tmp=$(mktemp "$base/tmp.window.XXXXXXXX") || die "could not stage the window."
-  if ! { cat $src > $tmp && chmod 755 $tmp && cmp -s $src $tmp && /bin/zsh -n $tmp &&
-         { [[ ${1:-} == undo ]] || cp $dst $old } && mv -f $tmp $dst }; then
-    rm -f $tmp; die "could not update the window."
+  for f in ups-event ups-window; do
+    staged[$f]=$(mktemp "$base/tmp.update.XXXXXXXX") && cat $from[$f] > $staged[$f] && chmod 755 $staged[$f] && cmp -s $from[$f] $staged[$f] ||
+      { rm -f $staged; die "could not stage the scripts. Nothing was changed." }
+  done
+  /bin/sh -n $staged[ups-event] && /bin/zsh -n $staged[ups-window] || { rm -f $staged; die "a script is not valid. Nothing was changed." }
+  if [[ -z $undo ]]; then
+    for f in ups-event ups-window; do cp $base/$f $base/etc/$f.previous || { rm -f $staged; die "could not keep the earlier version. Nothing was changed." }; done
   fi
-  cmp -s $src $dst || die "could not verify the window."
+  for f in ups-event ups-window; do
+    mv -f $staged[$f] $base/$f && cmp -s $from[$f] $base/$f || { rm -f $staged; die "could not replace $f. Run the same command again." }
+  done
   loaded $window
   if [[ $REPLY == present ]]; then
     pid=$(window_pid $window); launchctl kickstart -k $window >/dev/null 2>&1
     for i in {1..20}; do new=$(window_pid $window); [[ $new == <1-> && $new != $pid ]] && break; new=; sleep .5; done
-    [[ -n $new ]] || die "the window file was updated, but the window did not restart. Log out and in again."
+    [[ -n $new ]] || die "the files were updated, but the window did not restart. Log out and in again."
   fi
-  say "The window was $([[ ${1:-} == undo ]] && print restored || print updated). The shutdown service was not touched."; run_status
+  say "The scripts were $([[ $undo == undo ]] && print restored || print updated). The shutdown service was not restarted."; run_status
 }
 arm_ready() {
   local s
@@ -516,7 +527,7 @@ case ${1:-} in
   install) shift; install_all "$@" ;;
   status) run_status ;;
   countdown) countdown "${2:-}" ;;
-  update-window) update_window "${2:-}" ;;
+  update) update_scripts "${2:-}" ;;
   arm) arm ;;
   log-only) log_only ;;
   test-log) test_log ;;

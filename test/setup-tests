@@ -181,25 +181,25 @@ t_full() {
   run log-only; expect "back to log-only" says "LOG-ONLY. This Mac"
   print hello > $base/unrelated; run uninstall; expect "unrelated file is reported" says "did not create"; expect "unrelated file is kept" [ -e $base/unrelated ]
 }
-t_update_window() {
-  name=update-window; new update-window $me; install; local w=$base/ups-window
-  run update-window; expect "nothing to do" says "already up to date"
-  run update-window undo; expect "nothing to undo" says "no earlier window"
-  sed 's/save your work/old text/' $w > $top/old; cat $top/old > $w
-  cp $base/etc/client.conf $top/client; sed 's/^UPS=.*/UPS=sim@127.0.0.1:1/' $top/client > $base/etc/client.conf; run update-window; cat $top/client > $base/etc/client.conf; expect "refuses without a UPS on mains" says "must answer and be on mains"
-  expect "refusal changes nothing" cmp -s $w $top/old
+t_update() {
+  name=update; new update $me; install; local w=$base/ups-window e=$base/ups-event
+  run update; expect "nothing to do" says "already up to date"
+  run update undo; expect "nothing to undo" says "no earlier version"
+  sed 's/save your work/old text/' $w > $top/oldw; cat $top/oldw > $w; sed 's/ON MAINS/OLD TEXT/' $e > $top/olde; cat $top/olde > $e
+  cp $base/etc/client.conf $top/client; sed 's/^UPS=.*/UPS=sim@127.0.0.1:1/' $top/client > $base/etc/client.conf; run update; cat $top/client > $base/etc/client.conf; expect "refuses without a UPS on mains" says "must answer and be on mains"
+  expect "refusal keeps the window" cmp -s $w $top/oldw; expect "refusal keeps the event script" cmp -s $e $top/olde
   print "SHUT DOWN" | $setup arm > $top/out 2>&1; expect "armed for the test" says "ARMED. Undo"
   cp $base/log/loaded $top/loaded; cp $base/etc/upsmon.conf $top/conf; : > $top/launchctl.log
-  run update-window; expect "updates while armed" says "The window was updated"
+  run update; expect "updates while armed" says "The scripts were updated"
   expect "stays armed" says "Mode:      ARMED"
-  expect "new window installed" cmp -s $w $here/../ups-window
-  expect "can be run" test -x $w
+  expect "new window installed" cmp -s $w $here/../ups-window; expect "new event script installed" cmp -s $e $here/../ups-event
+  expect "window can be run" test -x $w; expect "event script can be run" test -x $e
   expect "service kept running" cmp -s $base/log/loaded $top/loaded
   expect "configuration unchanged" cmp -s $base/etc/upsmon.conf $top/conf
   expect "restarts only the window" [ "$(grep -v '^print' $top/launchctl.log)" = "kickstart -k gui/$(stat -f %u /dev/console)/local.ups-window" ]
-  run update-window undo; expect "undo restores" says "The window was restored"; expect "earlier window is back" cmp -s $w $top/old
-  print '#!/bin/sh' > $w; run update-window; expect "leaves an unknown file alone" says "not a window this script knows"; expect "unknown file kept" [ "$(<$w)" = '#!/bin/sh' ]
-  cat $top/old > $w; run update-window; : > $top/launchd/local.ups-window; expect "no staging files left" [ -z "$(print $base/tmp.*(N))" ]
+  run update undo; expect "undo restores" says "The scripts were restored"; expect "earlier window is back" cmp -s $w $top/oldw; expect "earlier event script is back" cmp -s $e $top/olde
+  print '#!/bin/sh' > $w; run update; expect "leaves an unknown file alone" says "not a script this installer knows"; expect "unknown file kept" [ "$(<$w)" = '#!/bin/sh' ]; expect "other script kept" cmp -s $e $top/olde
+  cat $top/oldw > $w; run update; : > $top/launchd/local.ups-window; expect "no staging files left" [ -z "$(print $base/tmp.*(N))" ]
   run log-only; run uninstall; expect "leaves nothing" clean
 }
 t_uninstall() { name=uninstall; new uninstall $me; install

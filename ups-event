@@ -9,9 +9,20 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 state="$UPS_STATE_DIR/state"
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$UPS_STATE_DIR/events.log"; }
+# The running service itself reports the harmless command. Anything unclear counts as armed.
+log_only() {
+  [ -n "${UPS_STARTED:-}" ] && grep -qxF "shutdown=${UPS_STARTED%/log/*}/log-only" "${UPS_STARTED%/*}/loaded" 2>/dev/null
+}
+# In log-only mode upsmon exits as if the Mac had shut down, and launchd starts it again.
+# State saved just before such a restart still describes the same outage.
+same_outage() {
+  log_only || return 1
+  started=$(stat -f %m "$UPS_STARTED") && saved=$(stat -f %m "$state") || return 1
+  [ $((started - saved)) -le 60 ] && [ $(($(date +%s) - started)) -le 60 ]
+}
 read_var() { "$NUT_PREFIX/bin/upsc" -W 4 "$UPS" "$1" 2>/dev/null; }
 field() { # state from before the last service start does not count
-  [ -n "${UPS_STARTED:-}" ] && [ "$state" -ot "$UPS_STARTED" ] && return
+  [ -n "${UPS_STARTED:-}" ] && [ "$state" -ot "$UPS_STARTED" ] && { same_outage || return; }
   sed -n "s/^$1=//p" "$state" 2>/dev/null
 }
 save() { # state deadline
@@ -19,7 +30,40 @@ save() { # state deadline
 }
 on_battery() { case " $1 " in *" OB "*) return 0 ;; esac; return 1; }
 on_mains() { case " $1 " in *" OL "*) return 0 ;; esac; return 1; }
+follow_outage() { # keep the battery level current until this outage ends or another call takes over
+  echo "$$" > "$UPS_STATE_DIR/follower"
+  set -m # its own process group, so launchd does not end it when upsmon exits in log-only mode
+  (
+    while [ "$(cat "$UPS_STATE_DIR/follower" 2>/dev/null)" = "$$" ] && [ "$(field deadline)" = "$deadline" ]; do
+      now=$(field state)
+      [ "$now" = online ] && break
+      read_var battery.charge > "$UPS_STATE_DIR/charge.new" && mv "$UPS_STATE_DIR/charge.new" "$UPS_STATE_DIR/charge"
+      if [ "$now" != onbatt ] && log_only; then
+        # A restarted upsmon does not report power or contact that came back while it was away.
+        status=$(read_var ups.status)
+        [ "$(field state)" = "$now" ] || continue
+        if on_mains "$status"; then
+          save online 0
+          log "ON MAINS"
+        elif [ "$now" = lost ] && on_battery "$status"; then
+          save shutdown "$deadline"
+          log "CONTACT BACK, still on battery"
+        else
+          touch "$state" # still current, also after a restart
+        fi
+      fi
+      sleep 5
+    done
+  ) </dev/null >/dev/null 2>&1 &
+  set +m
+}
 shut_down() {
+  if log_only; then
+    # Do not ask upsmon: it would exit, restart and begin a new countdown in the same outage.
+    log "LOG-ONLY: this Mac would shut down here: $1"
+    [ "$(field state)" = onbatt ] && save shutdown "$(field deadline)"
+    return
+  fi
   log "SHUTDOWN requested: $1"
   save shutdown "$(date +%s)"
   "$NUT_PREFIX/sbin/upsmon" -c fsd >/dev/null 2>&1 || log "ERROR upsmon did not accept the request"
@@ -27,40 +71,65 @@ shut_down() {
 
 case "$1" in
   onbatt)
+    previous=$(field state)
+    case "$previous" in shutdown | lost | lowbatt)
+      if log_only; then # the Mac would be off by now, so no new countdown
+        deadline=$(field deadline)
+        [ "$previous" = lowbatt ] || previous=shutdown
+        save "$previous" "$deadline"
+        log "STILL ON BATTERY"
+        follow_outage
+        exit 0
+      fi ;;
+    esac
     seconds=$(awk '$1 == "AT" && $4 == "START-TIMER" && $5 == "deadline" { print $6 }' "$UPS_CLIENT_DIR/upssched.conf")
     deadline=$(($(date +%s) + seconds))
+    rm -f "$UPS_STATE_DIR/charge" # from an earlier outage
     save onbatt "$deadline"
     log "ON BATTERY, deadline in ${seconds}s"
-    # Refresh the battery level for the window until this outage ends.
-    (
-      while [ "$(field deadline)" = "$deadline" ] && [ "$(field state)" != online ]; do
-        read_var battery.charge > "$UPS_STATE_DIR/charge.new" && mv "$UPS_STATE_DIR/charge.new" "$UPS_STATE_DIR/charge"
-        sleep 5
-      done
-    ) </dev/null >/dev/null 2>&1 &
+    follow_outage
     ;;
   online)
     save online 0
     log "ON MAINS, shutdown cancelled"
     ;;
   lowbatt)
-    save lowbatt "$(date +%s)"
-    log "LOW BATTERY, upsmon shuts down now"
+    if on_mains "$(read_var ups.status)"; then
+      log "LOW BATTERY on mains, no shutdown"
+    elif log_only && [ "$(field state)" = lowbatt ]; then
+      save lowbatt "$(field deadline)"
+    else
+      deadline=$(date +%s)
+      save lowbatt "$deadline"
+      log "LOW BATTERY, upsmon shuts down now"
+      if log_only; then follow_outage; fi
+    fi
     ;;
   commbad)
-    if [ "$(field state)" = onbatt ]; then
-      save lost "$(field deadline)"
-      log "CONTACT LOST on battery, upsmon shuts down after DEADTIME"
-    else
-      save unknown 0
-      log "CONTACT LOST on mains, no shutdown"
-    fi
+    case "$(field state)" in
+      shutdown | lowbatt)
+        if log_only; then save lost "$(field deadline)"; fi # a real shutdown is already under way
+        log "CONTACT LOST on battery"
+        ;;
+      onbatt | lost)
+        save lost "$(field deadline)"
+        log "CONTACT LOST on battery, upsmon shuts down after DEADTIME"
+        ;;
+      *)
+        save unknown 0
+        log "CONTACT LOST on mains, no shutdown"
+        ;;
+    esac
     ;;
   commok)
     log "CONTACT BACK"
     status=$(read_var ups.status)
     if on_battery "$status"; then
-      [ "$(field state)" = lost ] && save onbatt "$(field deadline)"
+      if [ "$(field state)" = lost ]; then
+        deadline=$(field deadline)
+        if log_only && [ "$deadline" -le "$(date +%s)" ]; then save shutdown "$deadline"; else save onbatt "$deadline"; fi
+        follow_outage
+      fi
     elif on_mains "$status"; then
       save online 0
     fi
@@ -84,7 +153,14 @@ case "$1" in
     ) </dev/null >/dev/null 2>&1 &
     ;;
   shutdown)
-    save shutdown "$(date +%s)"
+    if log_only; then
+      case "$(field state)" in
+        onbatt) save shutdown "$(field deadline)" ;;
+        shutdown | lost | lowbatt) save "$(field state)" "$(field deadline)" ;; # still current after the restart
+      esac
+    else
+      save shutdown "$(date +%s)"
+    fi
     log "UPSMON is running its shutdown command"
     ;;
   *) log "unknown event $1" ;;
