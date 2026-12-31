@@ -99,7 +99,7 @@ menu() {
         else if (flags["OL"]) state=flags["CHRG"] ? "On mains · Charging" : "On mains"
         if (flags["FSD"]) alert="Forced shutdown"
         else if (flags["OFF"]) alert="Output off"
-        else if (flags["LB"]) alert="Low battery"
+        else if (flags["LB"]) alert="UPS battery low"
         else if (flags["OVER"]) alert="Overload"
         else if (flags["RB"]) alert="Replace battery"
         else if (flags["ALARM"]) alert="UPS alarm"
@@ -111,7 +111,13 @@ menu() {
         }
         # upsc can exit successfully after a partial reply. Check the fields our APC supplies.
         if (nut == "Received" && (reason || !charge || !runtime || !load || !voltage)) nut="Incomplete"
-        if (alert) { title=alert; icon="exclamationmark.octagon.fill" }
+        if (alert) {
+            # The warning must not hide the battery level, which matters most now.
+            title=(alert == "UPS battery low" ? "UPS low" : alert)
+            if (charge) title=title " · " charge
+            if (flags["OB"] && runtime) title=title " · " runtime
+            icon="exclamationmark.octagon.fill"
+        }
         else if (reason) { title="UPS"; icon="questionmark.circle" }
         else if (flags["OB"]) {
             title=(charge ? charge : "Battery") (runtime ? " · " runtime : "")

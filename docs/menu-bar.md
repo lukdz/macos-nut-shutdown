@@ -30,6 +30,7 @@ A name can have up to 40 letters, digits, spaces and `. _ ( ) / -`. Undo either 
 ## Read the menu
 
 - A plug means mains power, a bolt means charging and a crossed-out bolt means a power cut. The runtime is the UPS's own estimate, not the shutdown countdown.
+- An exclamation mark means a warning from the UPS, such as `UPS low` or `Replace battery`. The battery level follows it, and in a power cut the runtime too.
 - A question mark means the UPS did not answer or its state is unclear. A triangle means that readings are incomplete or the local monitor needs a check. The menu says which.
 - **Shutdown mode** is `Armed` or `Log only`. **Monitor** should be `Running`. The menu compares the running service with its startup record. For a full check run `sudo ./setup status`.
 - The menu can miss a short power cut and can show old readings right after sleep. Use **Refresh now** if **Last poll** is old.

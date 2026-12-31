@@ -64,7 +64,15 @@ expect '^65% · 5m 58s [|] sfimage=exclamationmark[.]triangle[.]fill$' 'On batte
 sample='ups.status: OB LB
 battery.charge: 0
 battery.runtime: 0'
-expect '^Low battery [|] sfimage=exclamationmark[.]octagon[.]fill$' 'Battery +0%' '0m 00s'
+expect '^UPS low · 0% · 0m 00s [|] sfimage=exclamationmark[.]octagon[.]fill$' 'Battery +0%' '0m 00s' 'UPS battery low'
+sample='ups.status: OL RB
+battery.charge: 100
+battery.runtime: 720'
+expect '^Replace battery · 100% [|] sfimage=exclamationmark[.]octagon[.]fill$'
+sample='ups.status: OB OVER
+battery.charge: 64
+battery.runtime: 95'
+expect '^Overload · 64% · 1m 35s [|] sfimage=exclamationmark[.]octagon[.]fill$'
 for flag in FSD OFF OVER RB ALARM BYPASS CAL; do
     sample="ups.status: OL $flag"
     expect '^:exclamationmark[.]octagon[.]fill:'
@@ -127,7 +135,7 @@ expect 'mode +Unknown'
 table='1 0 root /sbin/launchd'
 expect 'Monitor +Not running' 'mode +Unknown' 'NUT data +Received' '^99% [|] sfimage=exclamationmark[.]triangle[.]fill$'
 sample='ups.status: OB LB'
-expect '^Low battery [|] sfimage=exclamationmark[.]octagon[.]fill$' 'On battery'
+expect '^UPS low [|] sfimage=exclamationmark[.]octagon[.]fill$' 'On battery'
 sample='ups.mfr: APC
 ups.model: Back-UPS ES 700G
 ups.status: OL'
