@@ -17,7 +17,7 @@ mode() {
 }
 save_now='**Save your work now.**'
 test_end="<br><br>**This test won't shut down your Mac.**"
-off_note() { print -r -- "<br><br>Automatic shutdown is off.<br>If on, this Mac $1" }
+off_note() { print -r -- "<br><br>**Automatic shutdown is off.**<br>If on, this Mac $1" }
 
 close() { (( pid )) && kill $pid 2>/dev/null; pid=0 }
 # --timer only closes the window. Its bar is hidden because it looks like a second countdown.
@@ -36,11 +36,12 @@ battery() {
 countdown_text() {
   local -i s=$(( deadline - EPOCHSECONDS )); (( s < 0 )) && s=0
   # The changing number ends its line, so its width never moves other text.
-  local time="**$(( s / 60 )):${(l:2::0:)$(( s % 60 ))}**"
+  # It is bold only when it counts down to something. With automatic shutdown off, that fact is bold instead.
+  local time="$(( s / 60 )):${(l:2::0:)$(( s % 60 ))}"
   case $(mode) in
     off) print -r -- "$(battery)$(off_note "would shut down in $time")" ;;
-    test) print -r -- "This Mac would shut down in $time<br>unless power returns.<br><br>$(battery)$test_end" ;;
-    *) print -r -- "This Mac shuts down in $time<br>unless power returns.<br><br>$(battery)" ;;
+    test) print -r -- "This Mac would shut down in **$time**<br>unless power returns.<br><br>$(battery)$test_end" ;;
+    *) print -r -- "This Mac shuts down in **$time**<br>unless power returns.<br><br>$(battery)" ;;
   esac
 }
 countdown() {
@@ -89,14 +90,14 @@ while true; do
         "This Mac could shut down within seconds." \
         "This Mac may shut down within seconds.<br>$save_now<br><br>Mains power was out at the last check.")" --button1text Hide ;;
       unknown) close; unknown_since=EPOCHSECONDS unknown_shown=0 ;; # short gaps are not worth a window
-      lowbatt) show battery.0percent red "UPS battery low" "$(by_mode \
+      lowbatt) show battery.0percent red "$([[ $(mode) == off ]] && print "UPS battery low" || print "Shutting down now")" "$(by_mode \
         "The UPS may switch off at any moment.<br>$save_now$(off_note "would shut down now.")" \
-        "This Mac would shut down now." \
-        "This Mac is shutting down now.<br>$save_now")" --button1text Hide ;;
+        "The UPS battery is low.<br>This Mac would shut down now." \
+        "The UPS battery is low.<br>$save_now")" --button1text Hide ;;
       shutdown)
         if [[ $(mode) == off ]]; then
           show bolt.slash.fill red "Power is still out" "$(still_out_text)" --button1text Hide
-        else show power red "Shutting down now" "$(by_mode "" "This Mac would shut down now." $save_now)" --button1text Hide; fi ;;
+        else show power red "Shutting down now" "$(by_mode "" "This Mac would shut down now." "Mains power was out at the last check.<br>$save_now")" --button1text Hide; fi ;;
     esac
   elif [[ $new == unknown ]]; then
     if (( ! unknown_shown && EPOCHSECONDS - unknown_since >= ${UPS_UNKNOWN_DELAY:-60} )); then
