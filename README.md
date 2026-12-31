@@ -1,12 +1,22 @@
 # macOS NUT Shutdown
 
-A power-cut warning and optional automatic shutdown for Apple silicon Macs connected to a [Network UPS Tools](https://networkupstools.org/) server. The UPS can be plugged into another computer. The Mac only needs a network connection to that server.
+A power-cut warning, a menu bar status and optional automatic shutdown for Apple silicon Macs connected to a [Network UPS Tools](https://networkupstools.org/) server. The UPS can be plugged into another computer. The Mac only needs a network connection to that server.
 
 **Beta · Starts in log-only mode.** Try a simulated outage without a UPS or administrator access. Real shutdowns require a desktop Mac and explicit confirmation.
 
-<img src="docs/demo.gif" width="720" alt="Illustrated preview of a power-cut countdown followed by cancellation when mains power returns">
+<img src="docs/demo.gif" width="720" alt="Menu bar showing 100% on mains, then a power-cut countdown with the battery level and runtime, then power returning and the shutdown being cancelled">
 
-Illustrated preview of the [battery warning](docs/on-battery.png) and [power restored notice](docs/power-restored.png). The actual windows use [swiftDialog](https://github.com/swiftDialog/swiftDialog).
+## What you see
+
+The warning says what is true for this Mac. With automatic shutdown on, the countdown comes first. With it off, the window says so and shows what would happen. A simulated power cut is always marked `TEST`.
+
+<img src="docs/windows.png" width="720" alt="Power-cut windows with automatic shutdown on, with it off and in a simulated power cut, and the window shown when power returns">
+
+An optional [menu bar item](docs/menu-bar.md) shows the battery level, runtime, shutdown mode and whether the UPS answers.
+
+<img src="docs/menu-bar.png" width="720" alt="Menu bar item on mains, in a power cut, with a low UPS battery and without an answer, next to the open menu">
+
+These are illustrations with the real texts and example readings. The actual windows use [swiftDialog](https://github.com/swiftDialog/swiftDialog) and the menu bar item uses [SwiftBar](https://github.com/swiftbar/SwiftBar).
 
 ## Try a simulated outage
 
@@ -84,4 +94,4 @@ See [installation details, troubleshooting and tests](docs/maintenance.md). To r
 
 The beta has simulator coverage and builds on a log-only trial that detected and cancelled a real outage. **Actual automatic power-off, sleep/wake and removal after a full live install remain unverified.** Keep independent protection in place while evaluating it.
 
-[MIT license](LICENSE) · NUT and swiftDialog are separate dependencies under their own licenses.
+[MIT license](LICENSE) · NUT, swiftDialog and SwiftBar are separate dependencies under their own licenses.

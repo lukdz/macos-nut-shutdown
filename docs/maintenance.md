@@ -24,7 +24,7 @@ Run `./setup status` for recent events and `sudo ./setup status` to compare the 
 
 ## Update or remove
 
-To replace the warning window and the event script, pull the latest version and run `sudo ./setup update` on stable mains. It works in log-only and armed mode. The shutdown service keeps running with the same countdown and password. `sudo ./setup update undo` restores the earlier versions.
+To replace the warning window and the event script, pull the latest version and run `sudo ./setup update` on stable mains. It works in log-only and armed mode. The shutdown service keeps running with the same countdown and password. `sudo ./setup update undo` restores the earlier versions. The [menu bar item](menu-bar.md#install-or-update) is updated separately.
 
 The installed copies do not track package upgrades. To refresh the rest, rotate credentials or change the address, record the endpoint, timer and sleep preference. Keep the password in a password manager. On stable mains switch to log-only, verify the mode, then run `sudo ./setup uninstall`. This also restores the recorded AC sleep timer if you opted into changing it.
 
@@ -37,6 +37,7 @@ Use Homebrew NUT for the dummy server. Run the tests without sudo from the repos
 ```sh
 ./test/outages
 ./test/log-only
+./test/menu-tests
 UPS_DIALOG_DMG="$HOME/Downloads/swiftDialog-3.1.1-5000.dmg" ./test/setup-tests
 ```
 

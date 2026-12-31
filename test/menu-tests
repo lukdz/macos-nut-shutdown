@@ -1,0 +1,149 @@
+#!/bin/zsh -f
+# No network, launchd changes or real shutdown commands. Only the fake upsc is run.
+set -eu
+source "${0:A:h:h}/ups.10s.sh"
+base=$(mktemp -d)
+trap 'rm -rf "$base"' EXIT
+mkdir -p "$base"/{nut/bin,log,etc}
+print "UPS=office@ups.example.net\nNUT_PREFIX=$base/nut" > "$base/etc/client.conf"
+cat > "$base/nut/bin/upsc" <<'STUB'
+#!/bin/sh
+[ "$1 $2 $3" = "-W 4 office@ups.example.net" ] || exit 1
+[ "$result" != hang ] || exec sleep 15
+if [ "$result" = slow ]; then sleep 3; result=0; fi
+printf '%s\n' "$sample"
+exit "$result"
+STUB
+chmod +x "$base/nut/bin/upsc"
+export result=0 sample
+parent="580 1 root $base/nut/sbin/upsmon"
+child="597 580 _upsclient $base/nut/sbin/upsmon"
+table="$parent"$'\n'"$child"
+launchctl() { print 'pid = 580'; }
+typeset -A saved=(page http://ups.example.net/)
+defaults() { [[ -n ${saved[$3]:-} ]] && print -r -- "$saved[$3]"; }
+ps() { print -r -- "$table"; }
+record() {
+    print -r -- "pid=$1
+conf=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+shutdown=$2" > "$base/log/loaded"
+}
+integer checks=0
+expect() {
+    local output=$(menu) pattern
+    for pattern in "$@"; do
+        if ! grep -Eq -- "$pattern" <<< "$output"; then
+            print -ru2 -- "Missing $pattern in menu:" "$output"
+            exit 1
+        fi
+        (( ++checks ))
+    done
+    if grep -Eq 'bash=|evil|param1=' <<< "$output"; then print -u2 'Untrusted text in menu'; exit 1; fi
+}
+record 580 "$base/log-only"
+sample='ups.status: OL
+battery.charge: 100
+battery.runtime: 720
+ups.load: 49
+input.voltage: 236.0'
+expect '^100% [|] sfimage=powerplug[.]fill$' 'On mains' '12m 00s' '49%' '236 V' 'mode +Log only' 'Monitor +Running' 'NUT data +Received' 'refresh=true'
+expect '^:checkmark[.]circle[.]fill: +On mains .*symbolize=true' 'Battery .*color=#[[:xdigit:]]{6},#[[:xdigit:]]{6}' \
+       '^Status and history .*sfimage=.* href=' '^Refresh now .*sfimage=arrow[.]clockwise refresh=true'
+sample=${sample/OL/OL CHRG}
+expect '^100% [|] sfimage=bolt[.]fill$'
+sample=${sample/OL CHRG/OB DISCHRG}
+expect '^100% · 12m 00s [|] sfimage=bolt[.]slash[.]fill$' '^:bolt[.]slash[.]fill: +On battery'
+sample='ups.status: OL CHRG
+input.voltage: 0.0
+battery.charge: 96'
+expect '^96% [|] sfimage=exclamationmark[.]triangle[.]fill$' 'On mains · Charging' 'voltage +0 V' 'runtime +—' 'NUT data +Incomplete'
+sample='ups.status: OB DISCHRG
+battery.charge: 65
+battery.runtime: 358'
+expect '^65% · 5m 58s [|] sfimage=exclamationmark[.]triangle[.]fill$' 'On battery'
+sample='ups.status: OB LB
+battery.charge: 0
+battery.runtime: 0'
+expect '^Low battery [|] sfimage=exclamationmark[.]octagon[.]fill$' 'Battery +0%' '0m 00s'
+for flag in FSD OFF OVER RB ALARM BYPASS CAL; do
+    sample="ups.status: OL $flag"
+    expect '^:exclamationmark[.]octagon[.]fill:'
+done
+sample='ups.status: OL OB'
+expect '^UPS [|] sfimage=questionmark[.]circle$' 'Unknown state' 'NUT data +Incomplete'
+sample='ups.status: OL
+ups.status: FSD
+battery.charge: 99'
+expect '^UPS [|] sfimage=questionmark[.]circle$' 'Unknown state' 'Battery +—'
+sample='ups.status: OFF'
+expect '^Output off [|] sfimage=exclamationmark[.]octagon[.]fill$'
+sample='ups.status: FSD'
+expect '^Forced shutdown [|] sfimage=exclamationmark[.]octagon[.]fill$'
+sample='ups.status: OL
+battery.charge: 12
+battery.charge: 100'
+expect '^UPS [|] sfimage=questionmark[.]circle$' 'Battery +—'
+sample='ups.status: OL
+battery.charge: 101
+battery.runtime: -1
+input.voltage: 236|bash=evil
+ups.load: 1.0 | param1=evil
+ups.model: x|bash=evil'
+expect 'Battery +—' 'runtime +—' 'voltage +—' 'Load +—'
+sample='battery.charge: 100'
+expect 'Unknown state' 'Battery +—'
+sample='ups.status: OL
+battery.charge: 99
+battery.runtime: 607
+ups.load: 56
+input.voltage: 238'
+result=slow
+expect '^99% [|] sfimage=powerplug[.]fill$' 'NUT data +Received' 'Last poll +[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}'
+result=1
+expect '^UPS [|] sfimage=questionmark[.]circle$' 'No fresh data' 'Battery +—' 'NUT data +Unavailable' 'Monitor +Running' 'Last poll'
+result=hang
+start=$SECONDS
+expect 'No fresh data'
+(( SECONDS - start < 9 )) || { print -u2 "Hung poll"; exit 1; }
+result=0
+record 580 '/sbin/shutdown -h now'
+expect '^99% [|] sfimage=powerplug[.]fill$' 'mode +Armed'
+record 123 '/sbin/shutdown -h now'
+expect 'mode +Unknown' '^99% [|] sfimage=exclamationmark[.]triangle[.]fill$' 'Check local monitor'
+record 580 'evil'
+expect 'mode +Unknown'
+rm "$base/log/loaded"
+expect 'mode +Unknown' 'Monitor +Running'
+print 'pid=580\nconf=bad\nshutdown=/sbin/shutdown -h now' > "$base/log/loaded"
+expect 'mode +Unknown'
+record 580 '/sbin/shutdown -h now'
+launchctl() { return 1; }
+expect 'Monitor +Unknown' 'mode +Unknown'
+launchctl() { print 'pid = 580'; }
+table="$parent"
+expect 'mode +Unknown' 'Monitor +Unknown'
+table="$parent"$'\n'"${child/597 580/597 123}"
+expect 'mode +Unknown'
+table='1 0 root /sbin/launchd'
+expect 'Monitor +Not running' 'mode +Unknown' 'NUT data +Received' '^99% [|] sfimage=exclamationmark[.]triangle[.]fill$'
+sample='ups.status: OB LB'
+expect '^Low battery [|] sfimage=exclamationmark[.]octagon[.]fill$' 'On battery'
+sample='ups.mfr: APC
+ups.model: Back-UPS ES 700G
+ups.status: OL'
+expect '^APC Back-UPS ES 700G [|] font='
+sample=${sample/Back-UPS/APC Back-UPS}
+expect '^APC Back-UPS ES 700G [|] font='
+saved=(name 'Office UPS')
+expect '^Office UPS [|] font='
+[[ $(menu) != *history* ]] || { print -u2 'A page link without a page'; exit 1; }
+saved=(name 'x | bash=evil' page 'http://x/ bash=evil')
+expect '^APC Back-UPS ES 700G [|] font='
+[[ $(menu) != *history* ]] || { print -u2 'Accepted an unsafe page'; exit 1; }
+saved=()
+print 'UPS=$(evil)' > "$base/etc/client.conf"
+expect 'No UPS configured' '^UPS [|] font='
+print 'UPS=office@ups.example.net' > "$base/etc/client.conf"
+rm "$base/nut/bin/upsc"
+expect 'Client missing' 'Battery +—'
+print "Passed $checks menu checks"

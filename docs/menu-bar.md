@@ -1,0 +1,41 @@
+# UPS in the menu bar
+
+[ups.10s.sh](../ups.10s.sh) is an optional [SwiftBar](https://github.com/swiftbar/SwiftBar) plugin. It shows the UPS charge in the menu bar and the readings, shutdown mode and monitor state in its menu. It only reads. The warning windows and the shutdown service work without it.
+
+![Menu bar item on mains, in a power cut, with a low UPS battery and without an answer, next to the open menu](menu-bar.png)
+
+It needs the [installed client](../README.md#connect-a-real-ups) and macOS with `/usr/bin/timeout`. It asks the UPS server from the client's settings every ten seconds, without a password.
+
+## Install or update
+
+1. Install [SwiftBar](https://github.com/swiftbar/SwiftBar/releases) in `~/Applications`. The plugin was tested with 2.1.1.
+2. From this checkout, as your normal user, copy the plugin to its own folder. Run the same commands to update it.
+
+   ```sh
+   plugins="$HOME/Library/Application Support/SwiftBar/LocalPlugins"
+   mkdir -p -m 700 "$plugins" && install -m 755 ups.10s.sh "$plugins/"
+   ```
+
+3. Open SwiftBar and select that `LocalPlugins` folder. SwiftBar runs every script in the folder and its subfolders, so keep other files out of it. Allow Local Network access when macOS asks.
+
+Two settings are optional. The menu shows the UPS model unless you set a name. It links to a web page, such as a UPS dashboard, only if you set one.
+
+```sh
+defaults write local.ups-menu name "Office UPS"
+defaults write local.ups-menu page "http://ups.example.net/"
+```
+
+A name can have up to 40 letters, digits, spaces and `. _ ( ) / -`. Undo either setting with `defaults delete local.ups-menu name` or `page`.
+
+## Read the menu
+
+- A plug means mains power, a bolt means charging and a crossed-out bolt means a power cut. The runtime is the UPS's own estimate, not the shutdown countdown.
+- A question mark means the UPS did not answer or its state is unclear. A triangle means that readings are incomplete or the local monitor needs a check. The menu says which.
+- **Shutdown mode** is `Armed` or `Log only`. **Monitor** should be `Running`. The menu compares the running service with its startup record. For a full check run `sudo ./setup status`.
+- The menu can miss a short power cut and can show old readings right after sleep. Use **Refresh now** if **Last poll** is old.
+
+Option-click the item for SwiftBar's own settings. If it is missing while SwiftBar runs, check **System Settings → Menu Bar**. To remove it, quit SwiftBar and move `ups.10s.sh` to the Trash. `./test/menu-tests` checks simulated readings and failures without touching the service.
+
+## Start SwiftBar at login
+
+Turn on SwiftBar's own login option in its settings, or add SwiftBar in **System Settings → General → Login Items**. Use only one of them.
