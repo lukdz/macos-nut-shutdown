@@ -1,12 +1,12 @@
 #!/bin/zsh -f
 # Exercise automatic shutdown switched off, with real NUT, a simulated UPS and a stand-in for
 # launchd that restarts upsmon when it exits. A stand-in dialog records every window.
-#   test/log-only [timer lowbatt contact restart armed]   (all at once, under a minute)
+#   test/log-only [timer lowbatt contact restart armed alarm alarmbattery nutdefault]   (all at once, under a minute)
 set -u
 (( EUID )) || { print "Refusing to run as root."; exit 1 }
 here=${0:A:h}; nut=/opt/homebrew/opt/nut
 if [[ ${1:-} != --one ]]; then
-  cases=($@); (( $#cases )) || cases=(timer lowbatt contact restart armed)
+  cases=($@); (( $#cases )) || cases=(timer lowbatt contact restart armed alarm alarmbattery nutdefault)
   tmp=$(mktemp -d /private/tmp/ups-log-only.XXXXXX); n=0
   for c in $cases; do (( n += 1 )); $0 --one $c $tmp/$c $(( 13610 + n )) > $tmp/$c.out 2>&1 & done; wait
   for c in $cases; do cat $tmp/$c.out; done
@@ -30,6 +30,7 @@ mkdir $run/log; : > $run/shown; : > $run/alive
 command=$run/log-only; [[ $name == armed ]] && command=$run/pretend-shutdown
 print "#!/bin/sh\necho ran >> $run/ran" > $command; chmod 700 $command
 sed -i '' "s|^SHUTDOWNCMD .*|SHUTDOWNCMD \"$command\"|" $run/etc/upsmon.conf
+[[ $name == nutdefault ]] && sed -i '' '/^ALARMCRITICAL/d' $run/etc/upsmon.conf
 # Records title and message, stays open until closed, like the real window.
 print '#!/bin/zsh -f\nwhile (( $# )); do case $1 in --title) t=$2 ;; --message) m=$2 ;; esac; shift; done\nprint -r -- "$t | $m" >> '$run'/shown\nexec sleep 100' > $run/dialog; chmod 700 $run/dialog
 service() {
@@ -66,6 +67,18 @@ contact)
   sim set "OL CHRG" 80; sim start-server; shows "Power is back" 1 80 ;;
 restart) # contact lost and regained on mains, then a window left over from before a restart
   sim kill-server; shows "UPS status unknown | Mains power was on at the last check"; sim start-server; shows "UPS contact is back | Mains power is on.$" ;;
+alarm) # a worn battery is not a power cut
+  sim set "OL RB" 100 "Replace battery!"; sleep 8; sim kill-server; shows "UPS status unknown | Mains power was on at the last check"; sleep 20
+  grep -q "active alarms: \[Replace battery" $run/upsmon.log && pass "NUT saw the alarm" || fail "NUT did not see the alarm"
+  [[ ! -e $run/ran ]] && pass "lost contact on mains does not shut down" || fail "the shutdown command ran"
+  sim start-server; shows "UPS contact is back" 1 80 ;;
+alarmbattery) # the alarm must not weaken the real protection
+  sim set "OB DISCHRG RB" 80 "Replace battery!"; shows "Power cut: save"; sim kill-server; sleep 30
+  [[ -s $run/ran ]] && pass "lost contact on battery still shuts down" || fail "the shutdown command did not run" ;;
+nutdefault) # without our setting NUT 2.8.3 and newer shuts down, so the alarm case tests something
+  sim set "OL RB" 100 "Replace battery!"; sleep 8; sim kill-server; sleep 25
+  grep -q "disabling the upsmon ALARMCRITICAL" $run/upsmon.log && pass "because of the alarm" || fail "the alarm was not the reason"
+  [[ -s $run/ran ]] && pass "NUT alone would shut down" || fail "NUT alone did not shut down" ;;
 armed)
   sim set "OB DISCHRG" 90; shows "Power cut: save your work | This Mac shuts down in \*\*0:0.\*\*<br>unless power returns."; shows "Shutting down now | Mains power was out at the last check.<br>\*\*Save your work now.\*\*$"
   sleep 7; [[ -s $run/ran ]] && pass "the shutdown command ran" || fail "the shutdown command did not run"

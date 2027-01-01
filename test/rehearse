@@ -3,7 +3,7 @@
 # on localhost only, with a SHUTDOWNCMD that writes a log line.
 #   UPS_TEST_DIR=<empty folder> rehearse start [seconds] [--window]
 #   rehearse demo   (about two minutes: warning, reminders, power back)
-#   rehearse set "OB DISCHRG" [charge] | kill-server | start-server | status | stop
+#   rehearse set "OB DISCHRG" [charge] [alarm] | kill-server | start-server | status | stop
 set -u
 umask 077
 (( EUID )) || { print "Refusing to run as root."; exit 1 }
@@ -28,7 +28,7 @@ stop_pid() {
   [[ $pid == <2-> && $(ps -p "$pid" -o args=) == *"$exe"* ]] && kill "$pid" 2>/dev/null
   : > $f
 }
-ups() { printf 'ups.status: %s\nbattery.charge: %s\nbattery.runtime: 600\nups.model: Simulated\n' "$1" "$2" > $run/etc/sim.new; mv $run/etc/sim.new $run/etc/sim.dev }
+ups() { printf 'ups.status: %s\nbattery.charge: %s\nbattery.runtime: 600\nups.model: Simulated\n' "$1" "$2" > $run/etc/sim.new; [[ -z ${3:-} ]] || print "ALARM \"$3\"" >> $run/etc/sim.new; mv $run/etc/sim.new $run/etc/sim.dev }
 server() { $nut/sbin/upsd -F >> $run/upsd.log 2>&1 & print $! > $run/upsd.pid }
 case ${1:-} in
 start)
@@ -70,7 +70,7 @@ start)
   sleep 2
   kill -0 "$(<$run/upsmon.pid)" 2>/dev/null || { print -u2 "See $run/upsmon.log"; $0 stop; exit 1 }
   $0 status ;;
-set) ups "$2" ${3:-90} ;;
+set) ups "$2" ${3:-90} "${4:-}" ;;
 kill-server) stop_pid upsd ;;
 start-server) server ;;
 demo)

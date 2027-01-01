@@ -84,7 +84,7 @@ Check the displayed server and timer before typing `SHUT DOWN`. Confirm that sta
 | Mains returns before commitment | The timer is cancelled. The deadline handler also checks for mains before acting. |
 | No online reading at the deadline | The monitor commits to shutdown, even if the server is unreachable. Recovery during the final delay cannot cancel it. |
 | Low battery, forced shutdown or lost contact while on battery | NUT can shut down early. Do not rely on the whole countdown. |
-| Lost contact while last on mains | A notice appears after a minute. The Mac cannot react to a power cut until contact returns. Check the server and network. |
+| Lost contact while last on mains | A notice appears after a minute. The Mac stays on, also if the UPS had an alarm such as "Replace battery!". The Mac cannot react to a power cut until contact returns. Check the server and network. |
 
 The monitor runs independently of the logged-in user. A restart during an outage can start a fresh countdown. Avoid restarting or reconfiguring it on battery.
 

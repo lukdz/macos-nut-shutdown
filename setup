@@ -5,7 +5,7 @@
 #   ./setup status                   show the active mode and UPS status
 #   sudo ./setup test-log            verify the log-only action (never armed)
 #   sudo ./setup countdown <seconds> change the countdown
-#   sudo ./setup update [undo]       replace the window and event scripts
+#   sudo ./setup update [undo]       apply fixes to an installed client
 #   sudo ./setup arm                 enable real shutdowns on a desktop
 #   sudo ./setup log-only            disable real shutdowns
 #   sudo ./setup uninstall           remove the client
@@ -437,12 +437,24 @@ control() {
   account_matches Users && account_matches Groups || die "unexpected service account."
 }
 window_pid() { launchctl print $1 2>/dev/null | awk '$1 == "pid" && $2 == "=" { print $3; exit }' }
-update_scripts() { # NUT starts ups-event for each event, so the shutdown service, its mode and its settings stay as they are.
+has_alarm_rule() { grep -q '^[[:space:]]*ALARMCRITICAL[[:space:]]' $base/etc/upsmon.conf }
+write_conf() { ( umask 077; print -r -- "$1" > $base/etc/upsmon.conf.new ) && mv -f $base/etc/upsmon.conf.new $base/etc/upsmon.conf }
+add_alarm_rule() { # for installations from before the template had it; restarts the service in the same mode
+  local text was; mode_read || die "the mode is unknown, so the alarm setting was not added."; was=$mode
+  running_in $was || die "the running service does not match its configuration, so the alarm setting was not added."
+  text=$(<$base/etc/upsmon.conf) || die "could not read the configuration."
+  service_stop || die "the service could not be stopped. This Mac may still shut down."
+  write_conf "$text
+ALARMCRITICAL 0" && service_start && wait_running $was && return
+  service_stop && write_conf "$text" && service_start && wait_running $was && die "the alarm setting could not be added. The earlier settings are back and the service is running."
+  die "the service is not running properly. Run: sudo ./setup status"
+}
+update_scripts() { # NUT starts ups-event for each event, so replacing the scripts needs no restart of the shutdown service.
   control; load_endpoint
   local undo=${1:-} window=$(window_target) pid new i f src
   local -A mark=(ups-event "# Called by upssched. Keeps the outage state that ups-window shows and makes the"
                  ups-window "# Runs in the logged-in user's session. Shows the state written by ups-event with")
-  local -A from staged; local -i same=1
+  local -A from staged; local -i same=1 alarm=0
   [[ -z $undo || $undo == undo ]] || die "use update or update undo."
   for f in ups-event ups-window; do
     from[$f]=$here/$f
@@ -450,26 +462,32 @@ update_scripts() { # NUT starts ups-event for each event, so the shutdown servic
     for src in $from[$f] $base/$f; do [[ -f $src && ! -L $src ]] && grep -qxF -- $mark[$f] $src || die "$src is not a script this installer knows. Nothing was changed."; done
     cmp -s $from[$f] $base/$f || same=0
   done
-  (( same )) && { say "The scripts are already up to date."; return }
+  [[ -z $undo ]] && ! has_alarm_rule && alarm=1
+  (( same && ! alarm )) && { say "The scripts are already up to date."; return }
   [[ " $(ups_status $base/nut/bin/upsc) " == *" OL "* ]] || die "the UPS must answer and be on mains power. Nothing was changed."
-  for f in ups-event ups-window; do
-    staged[$f]=$(mktemp "$base/tmp.update.XXXXXXXX") && cat $from[$f] > $staged[$f] && chmod 755 $staged[$f] && cmp -s $from[$f] $staged[$f] ||
-      { rm -f $staged; die "could not stage the scripts. Nothing was changed." }
-  done
-  /bin/sh -n $staged[ups-event] && /bin/zsh -n $staged[ups-window] || { rm -f $staged; die "a script is not valid. Nothing was changed." }
-  if [[ -z $undo ]]; then
-    for f in ups-event ups-window; do cp $base/$f $base/etc/$f.previous || { rm -f $staged; die "could not keep the earlier version. Nothing was changed." }; done
+  if (( ! same )); then
+    for f in ups-event ups-window; do
+      staged[$f]=$(mktemp "$base/tmp.update.XXXXXXXX") && cat $from[$f] > $staged[$f] && chmod 755 $staged[$f] && cmp -s $from[$f] $staged[$f] ||
+        { rm -f $staged; die "could not stage the scripts. Nothing was changed." }
+    done
+    /bin/sh -n $staged[ups-event] && /bin/zsh -n $staged[ups-window] || { rm -f $staged; die "a script is not valid. Nothing was changed." }
+    if [[ -z $undo ]]; then
+      for f in ups-event ups-window; do cp $base/$f $base/etc/$f.previous || { rm -f $staged; die "could not keep the earlier version. Nothing was changed." }; done
+    fi
+    for f in ups-event ups-window; do
+      mv -f $staged[$f] $base/$f && cmp -s $from[$f] $base/$f || { rm -f $staged; die "could not replace $f. Run the same command again." }
+    done
+    loaded $window
+    if [[ $REPLY == present ]]; then
+      pid=$(window_pid $window); launchctl kickstart -k $window >/dev/null 2>&1
+      for i in {1..20}; do new=$(window_pid $window); [[ $new == <1-> && $new != $pid ]] && break; new=; sleep .5; done
+      [[ -n $new ]] || die "the files were updated, but the window did not restart. Log out and in again."
+    fi
+    say "The scripts were $([[ $undo == undo ]] && print restored || print updated)."
   fi
-  for f in ups-event ups-window; do
-    mv -f $staged[$f] $base/$f && cmp -s $from[$f] $base/$f || { rm -f $staged; die "could not replace $f. Run the same command again." }
-  done
-  loaded $window
-  if [[ $REPLY == present ]]; then
-    pid=$(window_pid $window); launchctl kickstart -k $window >/dev/null 2>&1
-    for i in {1..20}; do new=$(window_pid $window); [[ $new == <1-> && $new != $pid ]] && break; new=; sleep .5; done
-    [[ -n $new ]] || die "the files were updated, but the window did not restart. Log out and in again."
-  fi
-  say "The scripts were $([[ $undo == undo ]] && print restored || print updated). The shutdown service was not restarted."; run_status
+  if (( alarm )); then add_alarm_rule; say "A UPS alarm with lost contact no longer shuts this Mac down on mains. The shutdown service was restarted in the same mode."
+  else say "The shutdown service was not restarted."; fi
+  run_status
 }
 arm_ready() {
   local s

@@ -24,7 +24,9 @@ Run `./setup status` for recent events and `sudo ./setup status` to compare the 
 
 ## Update or remove
 
-To replace the warning window and the event script, pull the latest version and run `sudo ./setup update` on stable mains. It works in log-only and armed mode. The shutdown service keeps running with the same countdown and password. `sudo ./setup update undo` restores the earlier versions. The [menu bar item](menu-bar.md#install-or-update) is updated separately.
+To replace the warning window and the event script, pull the latest version and run `sudo ./setup update` on stable mains. It works in log-only and armed mode. The countdown, password and mode stay the same. `sudo ./setup update undo` restores the earlier scripts. The [menu bar item](menu-bar.md#install-or-update) is updated separately.
+
+Since January 2027 the update also adds `ALARMCRITICAL 0` to `upsmon.conf` if the file does not mention it, and restarts the shutdown service once. NUT 2.8.3 and newer otherwise treats a UPS alarm followed by lost contact as a dead UPS. A worn battery and a server restart were then enough to shut a Mac down on mains. With the setting, lost contact still shuts the Mac down if it was on battery. To keep NUT's behavior, write `ALARMCRITICAL 1` instead. The installer leaves your value alone.
 
 The installed copies do not track package upgrades. To refresh the rest, rotate credentials or change the address, record the endpoint, timer and sleep preference. Keep the password in a password manager. On stable mains switch to log-only, verify the mode, then run `sudo ./setup uninstall`. This also restores the recorded AC sleep timer if you opted into changing it.
 
@@ -32,7 +34,7 @@ Resolve any reported cleanup failure before installing again. Install from a tru
 
 ## Reproduce the tests
 
-Use Homebrew NUT for the dummy server. Run the tests without sudo from the repository root. The [outage test](../test/outages) uses port 13598, the [window demo](../test/rehearse) uses 13493, the [log-only test](../test/log-only) uses 13611–13615, and the [installer tests](../test/setup-tests) use 13599 on loopback. Keep these ports free.
+Use Homebrew NUT for the dummy server. Run the tests without sudo from the repository root. The [outage test](../test/outages) uses port 13598, the [window demo](../test/rehearse) uses 13493, the [log-only test](../test/log-only) uses 13611–13618, and the [installer tests](../test/setup-tests) use 13599 on loopback. Keep these ports free.
 
 ```sh
 ./test/outages

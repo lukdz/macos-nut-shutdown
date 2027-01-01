@@ -43,6 +43,7 @@ S
   cat > $d/launchctl <<'S'
 #!/bin/zsh -f
 top=${0:A:h:h}; print -r -- "$*" >> $top/launchctl.log; l=$top/launchd; mkdir -p $l
+[[ -s $top/fault/launchctl-once && "$*" =~ "$(<$top/fault/launchctl-once)" ]] && { rm $top/fault/launchctl-once; exit 5 }
 [[ -s $top/fault/launchctl && "$*" =~ "$(<$top/fault/launchctl)" ]] && exit 5
 case $1 in
 print) n=${2:t}; [[ -e $l/$n ]] || exit 113; print "\tpid = $(<$l/$n)" ;;
@@ -201,6 +202,27 @@ t_update() {
   print '#!/bin/sh' > $w; run update; expect "leaves an unknown file alone" says "not a script this installer knows"; expect "unknown file kept" [ "$(<$w)" = '#!/bin/sh' ]; expect "other script kept" cmp -s $e $top/olde
   cat $top/oldw > $w; run update; : > $top/launchd/local.ups-window; expect "no staging files left" [ -z "$(print $base/tmp.*(N))" ]
   run log-only; run uninstall; expect "leaves nothing" clean
+}
+t_alarm() { # an installation from before the alarm setting
+  name=alarm; new alarm $me; install; local c=$base/etc/upsmon.conf; cp -p $c $top/new
+  expect "new installation has the setting" [ "$(grep -c '^ALARMCRITICAL 0$' $c)" = 1 ]
+  print "SHUT DOWN" | $setup arm > $top/out 2>&1; run countdown 5
+  older() { run log-only; $top/stubs/launchctl bootout system/local.ups-client; gone; sed '/^ALARMCRITICAL/d' $top/new > $c; $top/stubs/launchctl bootstrap system $top/Library/LaunchDaemons/local.ups-client.plist; sleep 3; print "SHUT DOWN" | $setup arm > $top/out 2>&1; cp $c $top/older; cp $base/log/loaded $top/loaded }
+  older; expect "older installation is armed" says "ARMED. Undo"; expect "older installation lacks it" [ "$(grep -c ALARMCRITICAL $c)" = 0 ]
+  cp $base/etc/client.conf $top/client; sed 's/^UPS=.*/UPS=sim@127.0.0.1:1/' $top/client > $base/etc/client.conf; run update; cat $top/client > $base/etc/client.conf
+  expect "refuses without a UPS on mains" says "must answer and be on mains"; expect "refusal keeps the settings" cmp -s $c $top/older
+  print "bootstrap system" > $top/fault/launchctl-once; run update
+  expect "a failed start is undone" says "The earlier settings are back"; expect "earlier settings restored" cmp -s $c $top/older
+  run status; expect "still armed after undoing" says "Mode:      ARMED"; cp $base/log/loaded $top/loaded
+  run update; expect "update adds it" says "no longer shuts this Mac down on mains"; expect "stays armed" says "Mode:      ARMED"; expect "same countdown" says "Countdown: 5 seconds"
+  expect "only that line was added" [ "$(diff $top/older $c | grep '^[<>]')" = "> ALARMCRITICAL 0" ]; expect "still private" [ "$(stat -f %Lp $c)" = 600 ]
+  expect "service loaded it" [ "$(grep conf= $base/log/loaded)" != "$(grep conf= $top/loaded)" ]
+  expect "scripts untouched" [ ! -e $base/etc/ups-event.previous ]
+  run update; expect "nothing to do afterwards" says "already up to date"
+  expect "nothing was shut down" [ ! -e $top/pretended ]
+  older; sed 's/^FINALDELAY 5/&\
+ALARMCRITICAL 1/' $top/older > $c; cp $c $top/own; run update; expect "own choice is respected" says "already up to date"; expect "own choice is kept" cmp -s $c $top/own
+  cp $top/new $c; run uninstall; expect "leaves nothing" clean
 }
 t_uninstall() { name=uninstall; new uninstall $me; install
   expect "sleep untouched by default" [ "$(<$top/sleep)" = 10 ]
