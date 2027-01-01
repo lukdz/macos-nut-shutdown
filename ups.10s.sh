@@ -55,7 +55,7 @@ menu() {
     server=$(sed -n 's/^UPS=//p' "$base/etc/client.conf" 2>/dev/null) || server=""
     name=$(setting name '[A-Za-z0-9][A-Za-z0-9 ._()/-]{0,39}') || name=""
     page=$(setting page 'https?://[A-Za-z0-9][A-Za-z0-9._:/?&=%#~-]{0,199}') || page=""
-    polled=$(date '+%m-%d %H:%M:%S')
+    polled=$(date '+%H:%M:%S')
     if [[ ! -x $base/nut/bin/upsc ]]; then
         reason="Client missing"
     elif [[ ! $server =~ '^[A-Za-z0-9_][A-Za-z0-9_.-]*@[A-Za-z0-9][A-Za-z0-9.-]*(:[1-9][0-9]{0,4})?$' ]]; then
@@ -69,16 +69,18 @@ menu() {
     monitor || :
     # SwiftBar parses menu actions after a pipe. Only show text from the UPS that has no special characters.
     awk -v reason="$reason" -v mode="$mode" -v worker="$worker" -v polled="$polled" -v name="$name" -v page="$page" '
-    # Explicit light/dark colors prevent SwiftBar from dimming read-only rows.
+    # SwiftBar makes every row with a text color selectable. Only the page link may be, so
+    # the others get the grey of macOS. The heavier weight keeps them readable. Icons keep their colors.
     BEGIN {
-        ink="color=#18181B,#F5F5F7"
+        info="font=.AppleSystemUIFontDemi size=13"
         green="#087443,#51E390"
         amber="#995000,#FFBF54"
         red="#B21C28,#FF8080"
     }
-    function row(name, value) { printf "%-14s%14s | font=Menlo size=13 %s\n", name, value, ink }
+    # SwiftBar has a tab stop every 100 points, so names must stay shorter than that.
+    function row(name, value) { print name "\\t" value " | " info }
     function statusLine(symbol, text, tint) {
-        print ":" symbol ":  " text " | symbolize=true sfsize=13 sfcolor=" tint " " ink
+        print ":" symbol ":  " text " | symbolize=true sfsize=13 sfcolor=" tint " " info
     }
     $1 == "ups.mfr:" || $1 == "ups.model:" {
         text=$0
@@ -134,11 +136,11 @@ menu() {
             name=about["ups.model:"]
             if (name && about["ups.mfr:"] && index(name,about["ups.mfr:"]) != 1) name=about["ups.mfr:"] " " name
         }
-        print (name ? name : "UPS") " | font=HelveticaNeue-Medium size=14 " ink
+        print (name ? name : "UPS") " | " info
         if (alert) statusLine("exclamationmark.octagon.fill",alert,red)
         if (reason) statusLine("questionmark.circle",reason,amber)
         else if (flags["OB"]) statusLine("bolt.slash.fill",state,amber)
-        else if (state && alert) print state " | " ink
+        else if (state && alert) print state " | " info
         else if (state) statusLine("checkmark.circle.fill",state,green)
         print "---"
         row("Battery",charge ? charge : "—")
@@ -148,12 +150,10 @@ menu() {
         print "---"
         row("NUT data",nut)
         row("Last poll",polled)
-        row("Shutdown mode",mode)
+        row("Shutdown",mode)
         row("Monitor",worker)
         if (checkLocal) statusLine("exclamationmark.triangle.fill","Check local monitor",amber)
-        print "---"
-        if (page) print "Status and history | sfimage=gauge.with.dots.needle.67percent href=" page
-        print "Refresh now | sfimage=arrow.clockwise refresh=true"
+        if (page) print "---\nStatus and history | sfimage=gauge.with.dots.needle.67percent href=" page
     }' <<< "$data"
 }
 

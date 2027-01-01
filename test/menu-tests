@@ -38,6 +38,8 @@ expect() {
         fi
         (( ++checks ))
     done
+    # Everything except the page link must stay unselectable, which needs rows without a text color.
+    if grep -Eq '(^|[ |])color=' <<< "$output"; then print -u2 'A row is selectable'; exit 1; fi
     if grep -Eq 'bash=|evil|param1=' <<< "$output"; then print -u2 'Untrusted text in menu'; exit 1; fi
 }
 record 580 "$base/log-only"
@@ -46,9 +48,9 @@ battery.charge: 100
 battery.runtime: 720
 ups.load: 49
 input.voltage: 236.0'
-expect '^100% [|] sfimage=powerplug[.]fill$' 'On mains' '12m 00s' '49%' '236 V' 'mode +Log only' 'Monitor +Running' 'NUT data +Received' 'refresh=true'
-expect '^:checkmark[.]circle[.]fill: +On mains .*symbolize=true' 'Battery .*color=#[[:xdigit:]]{6},#[[:xdigit:]]{6}' \
-       '^Status and history .*sfimage=.* href=' '^Refresh now .*sfimage=arrow[.]clockwise refresh=true'
+expect '^100% [|] sfimage=powerplug[.]fill$' 'On mains' '12m 00s' '49%' '236 V' '^Shutdown\\tLog only' 'Monitor\\tRunning' 'NUT data\\tReceived'
+expect '^:checkmark[.]circle[.]fill: +On mains .*symbolize=true' 'sfcolor=#[[:xdigit:]]{6},#[[:xdigit:]]{6}' \
+       '^Status and history .*sfimage=.* href='
 sample=${sample/OL/OL CHRG}
 expect '^100% [|] sfimage=bolt[.]fill$'
 sample=${sample/OL CHRG/OB DISCHRG}
@@ -56,7 +58,7 @@ expect '^100% · 12m 00s [|] sfimage=bolt[.]slash[.]fill$' '^:bolt[.]slash[.]fil
 sample='ups.status: OL CHRG
 input.voltage: 0.0
 battery.charge: 96'
-expect '^96% [|] sfimage=exclamationmark[.]triangle[.]fill$' 'On mains · Charging' 'voltage +0 V' 'runtime +—' 'NUT data +Incomplete'
+expect '^96% [|] sfimage=exclamationmark[.]triangle[.]fill$' 'On mains · Charging' 'voltage\\t0 V' 'runtime\\t—' 'NUT data\\tIncomplete'
 sample='ups.status: OB DISCHRG
 battery.charge: 65
 battery.runtime: 358'
@@ -64,7 +66,7 @@ expect '^65% · 5m 58s [|] sfimage=exclamationmark[.]triangle[.]fill$' 'On batte
 sample='ups.status: OB LB
 battery.charge: 0
 battery.runtime: 0'
-expect '^UPS low · 0% · 0m 00s [|] sfimage=exclamationmark[.]octagon[.]fill$' 'Battery +0%' '0m 00s' 'UPS battery low'
+expect '^UPS low · 0% · 0m 00s [|] sfimage=exclamationmark[.]octagon[.]fill$' 'Battery\\t0%' '0m 00s' 'UPS battery low'
 sample='ups.status: OL RB
 battery.charge: 100
 battery.runtime: 720'
@@ -78,11 +80,11 @@ for flag in FSD OFF OVER RB ALARM BYPASS CAL; do
     expect '^:exclamationmark[.]octagon[.]fill:'
 done
 sample='ups.status: OL OB'
-expect '^UPS [|] sfimage=questionmark[.]circle$' 'Unknown state' 'NUT data +Incomplete'
+expect '^UPS [|] sfimage=questionmark[.]circle$' 'Unknown state' 'NUT data\\tIncomplete'
 sample='ups.status: OL
 ups.status: FSD
 battery.charge: 99'
-expect '^UPS [|] sfimage=questionmark[.]circle$' 'Unknown state' 'Battery +—'
+expect '^UPS [|] sfimage=questionmark[.]circle$' 'Unknown state' 'Battery\\t—'
 sample='ups.status: OFF'
 expect '^Output off [|] sfimage=exclamationmark[.]octagon[.]fill$'
 sample='ups.status: FSD'
@@ -90,50 +92,50 @@ expect '^Forced shutdown [|] sfimage=exclamationmark[.]octagon[.]fill$'
 sample='ups.status: OL
 battery.charge: 12
 battery.charge: 100'
-expect '^UPS [|] sfimage=questionmark[.]circle$' 'Battery +—'
+expect '^UPS [|] sfimage=questionmark[.]circle$' 'Battery\\t—'
 sample='ups.status: OL
 battery.charge: 101
 battery.runtime: -1
 input.voltage: 236|bash=evil
 ups.load: 1.0 | param1=evil
 ups.model: x|bash=evil'
-expect 'Battery +—' 'runtime +—' 'voltage +—' 'Load +—'
+expect 'Battery\\t—' 'runtime\\t—' 'voltage\\t—' 'Load\\t—'
 sample='battery.charge: 100'
-expect 'Unknown state' 'Battery +—'
+expect 'Unknown state' 'Battery\\t—'
 sample='ups.status: OL
 battery.charge: 99
 battery.runtime: 607
 ups.load: 56
 input.voltage: 238'
 result=slow
-expect '^99% [|] sfimage=powerplug[.]fill$' 'NUT data +Received' 'Last poll +[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}'
+expect '^99% [|] sfimage=powerplug[.]fill$' 'NUT data\\tReceived' 'Last poll\\t[0-9]{2}:[0-9]{2}:[0-9]{2} '
 result=1
-expect '^UPS [|] sfimage=questionmark[.]circle$' 'No fresh data' 'Battery +—' 'NUT data +Unavailable' 'Monitor +Running' 'Last poll'
+expect '^UPS [|] sfimage=questionmark[.]circle$' 'No fresh data' 'Battery\\t—' 'NUT data\\tUnavailable' 'Monitor\\tRunning' 'Last poll'
 result=hang
 start=$SECONDS
 expect 'No fresh data'
 (( SECONDS - start < 9 )) || { print -u2 "Hung poll"; exit 1; }
 result=0
 record 580 '/sbin/shutdown -h now'
-expect '^99% [|] sfimage=powerplug[.]fill$' 'mode +Armed'
+expect '^99% [|] sfimage=powerplug[.]fill$' '^Shutdown\\tArmed'
 record 123 '/sbin/shutdown -h now'
-expect 'mode +Unknown' '^99% [|] sfimage=exclamationmark[.]triangle[.]fill$' 'Check local monitor'
+expect '^Shutdown\\tUnknown' '^99% [|] sfimage=exclamationmark[.]triangle[.]fill$' 'Check local monitor'
 record 580 'evil'
-expect 'mode +Unknown'
+expect '^Shutdown\\tUnknown'
 rm "$base/log/loaded"
-expect 'mode +Unknown' 'Monitor +Running'
+expect '^Shutdown\\tUnknown' 'Monitor\\tRunning'
 print 'pid=580\nconf=bad\nshutdown=/sbin/shutdown -h now' > "$base/log/loaded"
-expect 'mode +Unknown'
+expect '^Shutdown\\tUnknown'
 record 580 '/sbin/shutdown -h now'
 launchctl() { return 1; }
-expect 'Monitor +Unknown' 'mode +Unknown'
+expect 'Monitor\\tUnknown' '^Shutdown\\tUnknown'
 launchctl() { print 'pid = 580'; }
 table="$parent"
-expect 'mode +Unknown' 'Monitor +Unknown'
+expect '^Shutdown\\tUnknown' 'Monitor\\tUnknown'
 table="$parent"$'\n'"${child/597 580/597 123}"
-expect 'mode +Unknown'
+expect '^Shutdown\\tUnknown'
 table='1 0 root /sbin/launchd'
-expect 'Monitor +Not running' 'mode +Unknown' 'NUT data +Received' '^99% [|] sfimage=exclamationmark[.]triangle[.]fill$'
+expect 'Monitor\\tNot running' '^Shutdown\\tUnknown' 'NUT data\\tReceived' '^99% [|] sfimage=exclamationmark[.]triangle[.]fill$'
 sample='ups.status: OB LB'
 expect '^UPS low [|] sfimage=exclamationmark[.]octagon[.]fill$' 'On battery'
 sample='ups.mfr: APC
@@ -153,5 +155,5 @@ print 'UPS=$(evil)' > "$base/etc/client.conf"
 expect 'No UPS configured' '^UPS [|] font='
 print 'UPS=office@ups.example.net' > "$base/etc/client.conf"
 rm "$base/nut/bin/upsc"
-expect 'Client missing' 'Battery +—'
+expect 'Client missing' 'Battery\\t—'
 print "Passed $checks menu checks"
