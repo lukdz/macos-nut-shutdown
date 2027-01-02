@@ -5,15 +5,30 @@
   </picture>
 </h1>
 
-macOS NUT Shutdown warns you when the power goes out, shows UPS status in the menu bar and can shut down your Apple silicon Mac automatically. The UPS can be plugged into another computer. Your Mac only needs a network connection to the [Network UPS Tools](https://networkupstools.org/) server.
+[macOS NUT Shutdown](https://github.com/lukdz/macos-nut-shutdown) warns you when
+the power goes out. On an Apple silicon desktop Mac, it can also shut down the
+computer before the battery in your uninterruptible power supply (UPS) runs out.
 
-**Beta · Starts in log-only mode.** Try a simulated outage without a UPS or administrator access. Real shutdowns require a desktop Mac and explicit confirmation.
+In a home lab or small office, several computers may share one UPS. You can
+connect it to a Raspberry Pi or another computer running
+[Network UPS Tools (NUT)](https://networkupstools.org/). Your Mac monitors
+the UPS over the network and can show the estimated runtime in the menu bar.
+
+**The client starts in log-only mode.** It shows warnings and records when
+the Mac would shut down. Automatic shutdown requires explicit confirmation.
+MacBooks stay in log-only mode.
+
+Written in [Zsh](https://www.zsh.org/) and [POSIX shell](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html)
+and released under the [MIT license](LICENSE). First published in December 2026.
+Current version [v0.1.0](https://github.com/lukdz/macos-nut-shutdown/tree/v0.1.0) (January 2, 2027).
+
+[Try it](#try-a-simulated-outage) · [Install](#connect-a-real-ups) · [Menu bar](docs/menu-bar.md) · [Automatic shutdown](#enable-automatic-shutdown) · [Maintenance](docs/maintenance.md) · [Participation](#participation)
 
 <img src="docs/demo.gif" width="720" alt="Menu bar showing 100% on mains, then a power-cut countdown with the battery level and runtime, then power returning and the shutdown being cancelled">
 
 ## What you see
 
-The warning says what is true for this Mac. With automatic shutdown on, the countdown comes first. With it off, the window says so and shows what would happen. A simulated power cut is always marked `TEST`.
+When automatic shutdown is on, the warning leads with the countdown. In log-only mode, it shows what would happen and makes clear that the Mac will stay on. A simulated power cut is always marked `TEST`.
 
 <img src="docs/windows.png" width="720" alt="Power-cut windows with automatic shutdown on, with it off and in a simulated power cut, and the window shown when power returns">
 
@@ -23,9 +38,17 @@ An optional [menu bar item](docs/menu-bar.md) shows the battery level, runtime, 
 
 These are illustrations with the real texts and example readings. The actual windows use [swiftDialog](https://github.com/swiftDialog/swiftDialog) and the menu bar item uses [SwiftBar](https://github.com/swiftbar/SwiftBar).
 
+If you have a web dashboard, set its URL in the [menu bar settings](docs/menu-bar.md#install-or-update)
+to add **Open UPS dashboard**. The companion [nut-ups-dashboard](https://github.com/lukdz/nut-ups-dashboard)
+charts battery levels and past outages. You can also link to
+[nut_webgui](https://github.com/SuperioOne/nut_webgui) or another dashboard.
+
 ## Try a simulated outage
 
-On an Apple silicon Mac with Homebrew, run these commands as your normal user. The client needs macOS with `/usr/bin/timeout` and a version of `/usr/bin/lockf` that accepts a file descriptor. The preflight check tests both.
+You can try the simulator without a UPS or administrator access. On an Apple
+silicon Mac with [Homebrew](https://brew.sh/), run these commands as your normal
+user. The preflight check verifies that macOS has `/usr/bin/timeout` and a
+version of `/usr/bin/lockf` that accepts a file descriptor.
 
 ```sh
 git clone https://github.com/lukdz/macos-nut-shutdown.git
@@ -34,22 +57,32 @@ brew install nut
 ./test/outages
 ```
 
-Look for three passes in about a minute. The preflight check distinguishes mains from battery power. Power returns during the first countdown. In the second, NUT reaches the deadline and writes a log entry. `./test/log-only` checks the windows with automatic shutdown off. Both tests use a dummy UPS on localhost, a temporary configuration and a log-only command. They never need the installed service.
+In about a minute, look for these three lines in the output.
 
-To see the warning windows too, put [swiftDialog 3.1.1](https://github.com/swiftDialog/swiftDialog/releases/tag/v3.1.1) in `~/Applications/Dialog.app` and run `./test/rehearse demo`. The two-minute demo shows the countdown, reminders and cancellation. Every title starts with `TEST:`. If the app is elsewhere, set `DIALOG` to the full path of its `Contents/MacOS/dialogcli` executable.
+```text
+PASS  Preflight accepted mains and rejected battery power.
+PASS  Power returned and the timer was cancelled.
+PASS  Sustained outage ran the log-only action once.
+```
+
+Run `./test/log-only` to check the warning messages too. Both tests use a
+simulated UPS on this Mac, a temporary configuration and a command that logs
+what would happen. They leave the installed service alone.
+
+To see the warning windows, put [swiftDialog 3.1.1](https://github.com/swiftDialog/swiftDialog/releases/tag/v3.1.1) in `~/Applications/Dialog.app` and run `./test/rehearse demo`. The two-minute demo shows the countdown, reminders and cancellation. Every title starts with `TEST:`. If the app is elsewhere, set `DIALOG` to the full path of its `Contents/MacOS/dialogcli` executable.
 
 ## Connect a real UPS
 
 You need an existing NUT server with a dedicated `upsmon secondary` account. Use a trusted network. Keep the server and network equipment on battery power too. This client only shuts down the local Mac. It does not switch off the UPS.
 
-1. Install the Xcode Command Line Tools and NUT. The installer prefers MacPorts under `/opt/local` (`sudo port install nut`) and otherwise uses Homebrew under `/opt/homebrew`. Leave the package manager's NUT service stopped.
+1. Install the Xcode Command Line Tools (`xcode-select --install`) and NUT. The installer prefers [MacPorts](https://www.macports.org/) under `/opt/local` (`sudo port install nut`) and otherwise uses Homebrew under `/opt/homebrew` (`brew install nut`). Leave the package manager's NUT service stopped.
 2. Replace `office@ups.example.net` below with the UPS name and server hostname or IPv4 address. A port is optional, as in `office@ups.example.net:3493`. Run the check from the cloned directory with mains connected.
 
    ```sh
    ./setup check office@ups.example.net
    ```
 
-3. Look for `OL` (online) and `Ready.` Review the [installer](setup) before granting administrator access. Install with a 180-second example countdown and enter the NUT credentials when prompted. Both fields accept letters, digits, hyphens and underscores.
+3. Look for `OL` (online) and `Ready.` Review the [installer](setup) before granting administrator access. It downloads and [verifies swiftDialog](docs/maintenance.md#installed-components) for the warning windows. Install with a 180-second example countdown and enter the NUT credentials when prompted. Both fields accept letters, digits, hyphens and underscores.
 
    ```sh
    sudo ./setup install office@ups.example.net 180
@@ -104,6 +137,24 @@ The monitor runs independently of the logged-in user. A restart during an outage
 
 See [installation details, troubleshooting and tests](docs/maintenance.md). To remove the client on stable mains, run `sudo ./setup uninstall` from this checkout. This removes its logs and credentials too. It leaves the original packages installed.
 
-The beta has simulator coverage and builds on a log-only trial that detected and cancelled a real outage. **Actual automatic power-off, sleep/wake and removal after a full live install remain unverified.** Keep independent protection in place while evaluating it.
+The simulator tests cover outages and recovery. In a real outage, a Mac in
+log-only mode detected the power cut and cancelled the countdown when power
+returned. **Actual automatic power-off, sleep/wake and removal after a full
+live install remain unverified.** Keep independent protection in place while
+evaluating it.
+
+## Participation
+
+[lukdz](https://github.com/lukdz) maintains this project. To report a bug,
+open a [GitHub issue](https://github.com/lukdz/macos-nut-shutdown/issues)
+with your macOS and NUT versions, the project tag or commit, and what you
+expected and observed. Remove credentials, hostnames and private addresses
+from logs and screenshots. Never post `upsmon.conf` from an installed client.
+
+[Pull requests](https://github.com/lukdz/macos-nut-shutdown/pulls) are welcome.
+For behavior changes, include a test and say which [checks](docs/maintenance.md#reproduce-the-tests)
+you ran. Use the simulator to reproduce outages.
+
+## License
 
 [MIT license](LICENSE) · NUT, swiftDialog and SwiftBar are separate dependencies under their own licenses.
