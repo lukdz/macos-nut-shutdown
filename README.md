@@ -1,6 +1,11 @@
-# macOS NUT Shutdown
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.webp">
+    <img src="docs/logo-light.webp" width="512" alt="macOS NUT Shutdown">
+  </picture>
+</h1>
 
-A power-cut warning, a menu bar status and optional automatic shutdown for Apple silicon Macs connected to a [Network UPS Tools](https://networkupstools.org/) server. The UPS can be plugged into another computer. The Mac only needs a network connection to that server.
+macOS NUT Shutdown warns you when the power goes out, shows UPS status in the menu bar and can shut down your Apple silicon Mac automatically. The UPS can be plugged into another computer. Your Mac only needs a network connection to the [Network UPS Tools](https://networkupstools.org/) server.
 
 **Beta · Starts in log-only mode.** Try a simulated outage without a UPS or administrator access. Real shutdowns require a desktop Mac and explicit confirmation.
 
