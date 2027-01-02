@@ -237,7 +237,7 @@ set_mode() { # log-only|armed, with the service stopped
 
 # --- removal, also used to undo a failed installation ------------------------------------
 teardown() {
-  local -i bad=0; local item f prev target=$(window_target)
+  local -i bad=0; local item f prev current target=$(window_target)
   if (( started )); then
     unload $target || return 1
     unload $label || return 1
@@ -245,7 +245,14 @@ teardown() {
   fi
   if (( made_sleep )); then
     prev=$(<$base/etc/previous-sleep) 2>/dev/null
-    [[ $prev == <-> ]] && { [[ "$(sleep_minutes)" == $prev ]] || pmset -c sleep $prev } && [[ "$(sleep_minutes)" == $prev ]] && say "The previous sleep setting is back." || { problem "set system sleep yourself in System Settings > Energy."; bad=1 }
+    current=$(sleep_minutes)
+    if [[ $current == <1-> && $current != $prev ]]; then
+      say "Keeping the sleep setting changed since installation."
+    elif [[ $prev == <-> ]] && { [[ $current == $prev ]] || pmset -c sleep $prev } && [[ "$(sleep_minutes)" == $prev ]]; then
+      say "The previous sleep setting is back."
+    else
+      problem "set system sleep yourself in System Settings > Energy."; bad=1
+    fi
   fi
   (( made_user )) && { record_delete Users "$user_guid" || bad=1 }
   (( made_group && ! bad )) && { record_delete Groups "$group_guid" || bad=1 }
@@ -275,8 +282,13 @@ uninstall() {
 
 # --- installation ------------------------------------------------------------------------
 sleep_minutes() { pmset -g custom | awk '/^AC Power/ { a = 1 } a && $1 == "sleep" { print $2; exit }' }
+event_tools() {
+  [[ -x /usr/bin/timeout ]] && ( lockf -t 1 9 ) 9< "$here/ups-event" 2>/dev/null ||
+    { problem "This Mac needs /usr/bin/timeout and lockf with file descriptor support."; return 1 }
+}
 nut_ready() {
   local f
+  event_tools || return 1
   for f in $nut_src/bin/upsc $nut_src/sbin/{upsmon,upssched}; do
     [[ -x $f ]] || { problem "Missing $f. Install NUT with sudo /opt/local/bin/port install nut (MacPorts) or brew install nut (Homebrew)."; return 1 }
   done
@@ -390,10 +402,10 @@ $(tail -n 5 $base/log/upsmon.log 2>/dev/null)"
 }
 
 # --- everyday commands -------------------------------------------------------------------
-ups_status() { $1 -W 5 $ups ups.status 2>/dev/null }
+ups_status() { timeout -k 1 7 $1 -W 5 $ups ups.status 2>/dev/null }
 healthy_mains() {
   case " $1 " in
-    *" OB "*|*" FSD "*|*" LB "*|*" OFF "*|*" ALARM "*|*" OVER "*|*" RB "*) return 1 ;;
+    *" OB "*|*" FSD "*|*" LB "*|*" OFF "*|*" ALARM "*|*" OVER "*|*" RB "*|*" CAL "*|*" BYPASS "*) return 1 ;;
     *" OL "*) return 0 ;;
     *) return 1 ;;
   esac
@@ -406,7 +418,7 @@ check() {
   [[ $(uname -m) == arm64 ]] || { problem "only Apple silicon was tested."; bad=1 }
   if nut_ready; then
     say "NUT:           $provider $($nut_src/bin/upsc -V 2>&1 | grep -o '2\.[0-9.]*' | head -1)"
-    s=$(ups_status $nut_src/bin/upsc)
+    s=$(ups_status $nut_src/bin/upsc) || s=
     if [[ -n $s ]]; then
       say "UPS:           answers, status $s"
       healthy_mains "$s" || { problem "verify stable mains and clear UPS alarms before setup."; bad=1 }
@@ -443,6 +455,8 @@ add_alarm_rule() { # for installations from before the template had it; restarts
   local text was; mode_read || die "the mode is unknown, so the alarm setting was not added."; was=$mode
   running_in $was || die "the running service does not match its configuration, so the alarm setting was not added."
   text=$(<$base/etc/upsmon.conf) || die "could not read the configuration."
+  require_mains update
+  trap 'die "interrupted during update. Monitoring may be stopped. Run: sudo ./setup status"' INT TERM HUP
   service_stop || die "the service could not be stopped. This Mac may still shut down."
   write_conf "$text
 ALARMCRITICAL 0" && service_start && wait_running $was && return
@@ -464,7 +478,8 @@ update_scripts() { # NUT starts ups-event for each event, so replacing the scrip
   done
   [[ -z $undo ]] && ! has_alarm_rule && alarm=1
   (( same && ! alarm )) && { say "The scripts are already up to date."; return }
-  [[ " $(ups_status $base/nut/bin/upsc) " == *" OL "* ]] || die "the UPS must answer and be on mains power. Nothing was changed."
+  event_tools || die "cannot run the event handler."
+  require_mains update
   if (( ! same )); then
     for f in ups-event ups-window; do
       staged[$f]=$(mktemp "$base/tmp.update.XXXXXXXX") && cat $from[$f] > $staged[$f] && chmod 755 $staged[$f] && cmp -s $from[$f] $staged[$f] ||
@@ -489,40 +504,93 @@ update_scripts() { # NUT starts ups-event for each event, so replacing the scrip
   else say "The shutdown service was not restarted."; fi
   run_status
 }
-arm_ready() {
+replacement_warning() {
+  # RB alone identifies a worn battery. ALARM may also cover another fault,
+  # so check its description and make sure power didn't change during the read.
+  local flag detail
+  [[ " $1 " == *" OL "* && " $1 " == *" RB "* ]] || return 1
+  for flag in ${=1}; do
+    case $flag in OL|RB|ALARM|CHRG) ;; *) return 1 ;; esac
+  done
+  if [[ " $1 " == *" ALARM "* ]]; then
+    detail=$(timeout -k 1 7 $base/nut/bin/upsc -W 5 $ups ups.alarm 2>/dev/null) || return 1
+    [[ ${detail:l} == 'replace battery!' || ${detail:l} == 'replace battery' ]] || return 1
+    local latest
+    latest=$(ups_status $base/nut/bin/upsc) && [[ $latest == "$1" ]] || return 1
+  fi
+}
+require_mains() {
   local s
-  running_in log-only || die "the service is not running in verified log-only mode."
-  # This is the endpoint the live secondary actually monitors. Never arm on
-  # an online reading from another server if the two files disagree.
+  # A healthy reading from a different server cannot clear this check.
   [[ $(awk '$1 == "MONITOR" {print $2, $3, $6}' $base/etc/upsmon.conf) == "$ups 1 secondary" ]] || die "monitor and client endpoints do not match."
-  s=$(ups_status $base/nut/bin/upsc) || die "the UPS must answer before arming."
-  healthy_mains "$s" || die "unsafe UPS status: $s. Verify stable mains before arming."
+  s=$(ups_status $base/nut/bin/upsc) || die "the UPS must answer and be on mains power."
+  healthy_mains "$s" && return 0
+  if [[ ${1:-} == update ]] && replacement_warning "$s" && running_in log-only; then
+    say "WARNING: Replace battery. Updating on mains in verified LOG-ONLY mode."
+    return 0
+  fi
+  die "unsafe UPS status: $s. Verify stable mains before continuing."
+}
+arm_ready() {
+  running_in log-only || die "the service is not running in verified log-only mode."
+  require_mains
 }
 arm() {
   control; load_endpoint; laptop && die "this is a laptop. Real shutdowns are only for desktop Macs."
   local seconds=$(awk '$4 == "START-TIMER" && $5 == "deadline" { print $6 }' $base/etc/upssched.conf)
   valid_seconds "$seconds"; arm_ready
   say "Monitoring $ups. A sleeping Mac may miss an outage."
+  say "Loss of contact during calibration or bypass can trigger shutdown even on mains."
   say "This Mac WILL SHUT DOWN after a $seconds second countdown and NUT's final delay. Unsaved work may be lost."; confirm
   arm_ready
   [[ $(awk '$4 == "START-TIMER" && $5 == "deadline" { print $6 }' $base/etc/upssched.conf) == "$seconds" ]] || die "the countdown changed, so nothing was armed."
+  trap 'die "interrupted during arming. Monitoring may be stopped or armed. Run: sudo ./setup log-only"' INT TERM HUP
   if service_stop && set_mode armed && service_start && wait_running armed; then say "ARMED. Undo with: sudo ./setup log-only"; return; fi
   service_stop && set_mode log-only && service_start && wait_running log-only && die "arming failed. The Mac is back in log-only mode."
   die "arming failed and log-only mode could not be confirmed. Run: sudo ./setup uninstall"
 }
 log_only() {
-  control; service_stop || die "the service could not be stopped. This Mac may still shut down."
-  set_mode log-only || die "the configuration is not as expected. The service stays stopped, so this Mac will not shut down and is not protected."
+  need_root; installed
+  # Remove the boot entry first. If validation or the mode change fails,
+  # a reboot must not silently reload the armed configuration. Keep the
+  # exact plist in our private installation so a retry can restore it.
+  local parked=$base/etc/daemon.paused
+  trap 'die "disarming interrupted. This Mac may still shut down. Retry: sudo ./setup log-only"' INT TERM HUP
+  if [[ -e $daemon || -L $daemon ]]; then
+    [[ -f $daemon && ! -L $daemon && "$(<$daemon)" == "$(daemon_text)" ]] || die "unexpected daemon file. This Mac may still shut down."
+    if [[ -e $parked || -L $parked ]]; then
+      [[ ! -L $parked && $parked -ef $daemon ]] && rm $daemon || die "cannot disable startup. This Mac may still shut down."
+    else
+      mv $daemon $parked || die "cannot disable startup. This Mac may still shut down."
+    fi
+  fi
+  [[ -f $parked && ! -L $parked && "$(<$parked)" == "$(daemon_text)" ]] || die "cannot verify the disabled daemon. This Mac may still shut down."
+  unload $label || die "the service could not be stopped. This Mac may still shut down."
+  # Only signal processes by UID after checking the recorded account.
+  account_load && account_matches Groups && account_idle ||
+    die "startup disabled. Cannot verify the account or its processes. This Mac is not protected."
+  set_mode log-only || die "the configuration is not as expected. The service stays stopped across restarts. This Mac is not protected."
+  ln -h $parked $daemon && rm $parked || die "cannot restore startup. Retry: sudo ./setup log-only"
   service_start && wait_running log-only || die "the configuration is log-only, but the service is not running properly."
   say "LOG-ONLY. This Mac will not shut down."
 }
 countdown() {
-  local seconds=${1:-0} text was; valid_seconds $seconds; control
-  mode_read || die "the mode is unknown."; was=$mode
-  text=$(<$base/etc/upssched.conf) && [[ $text =~ 'AT ONBATT \* START-TIMER deadline [0-9]+' ]] || die "the timer settings are not as expected."
-  service_stop || die "the service could not be stopped."
-  put $base/etc/upssched.conf 644 "${text/$MATCH/AT ONBATT * START-TIMER deadline $seconds}"
-  service_start && wait_running $was || die "the service is not running properly."
+  local seconds=${1:-0} text file=$base/etc/upssched.conf
+  valid_seconds $seconds; control; load_endpoint
+  mode_read && running_in $mode || die "the running service does not match its configuration."
+  require_mains
+  # upssched reads this file on each notification. Atomic replacement
+  # keeps monitoring active and leaves the old timer intact on failure.
+  text=$(awk -v seconds=$seconds '
+    $4 == "START-TIMER" && $5 == "deadline" {
+      if ($0 !~ /^AT ONBATT [*] START-TIMER deadline [0-9]+$/) exit 1
+      count++; $6 = seconds
+    }
+    { print }
+    END { if (count != 1) exit 1 }
+  ' $file) || die "the timer settings are not as expected."
+  put $file.new 644 "$text"
+  mv -f $file.new $file || die "could not replace the timer settings. The previous countdown is unchanged."
   say "The countdown is now $seconds seconds."
 }
 test_log() {
@@ -530,6 +598,7 @@ test_log() {
   mode_read || die "the mode is unknown, so nothing was sent."
   [[ $mode == log-only ]] || die "test-log requires log-only mode, nothing was sent."
   running_in log-only || die "the running service does not match its configuration, so nothing was sent."
+  load_endpoint; require_mains
   say "Testing the log-only action."
   [[ -e $log ]] && before=$(stat -f %z $log)
   NUT_PIDPATH=$base/pid NUT_ALTPIDPATH=$base/pid NUT_CONFPATH=$base/etc NUT_STATEPATH=$base/state $base/nut/sbin/upsmon -c fsd >/dev/null 2>&1 || die "upsmon did not accept the request."

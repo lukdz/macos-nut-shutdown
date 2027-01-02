@@ -1,0 +1,132 @@
+#!/bin/zsh -f
+# Exercise races inside ups-event. No network, NUT processes or real commands.
+set -eu
+(( EUID )) || { print "Refusing to run as root."; exit 1 }
+event=${0:A:h:h}/ups-event
+work=$(mktemp -d /private/tmp/ups-events.XXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+export UPS_CLIENT_DIR=$work/etc
+mkdir -p $work/{bin,sbin,etc}
+print "UPS=mock@localhost\nNUT_PREFIX=$work" > $work/etc/client.conf
+print 'AT ONBATT * START-TIMER deadline 180' > $work/etc/upssched.conf
+cat > $work/bin/upsc <<'STUB'
+#!/bin/sh
+cd "$UPS_STATE_DIR" || exit 1
+if [ "$4" = battery.charge ]; then echo 75; exit 0; fi
+if [ -e hold ]; then
+  touch reading
+  while [ -e hold ]; do sleep .05; done
+fi
+cat reply 2>/dev/null
+STUB
+cat > $work/sbin/upsmon <<'STUB'
+#!/bin/sh
+echo "$*" >> "$UPS_STATE_DIR/requests"
+STUB
+chmod 700 $work/bin/upsc $work/sbin/upsmon
+start_case() {
+  export UPS_STATE_DIR=$work/$1
+  mkdir $UPS_STATE_DIR
+  cd $UPS_STATE_DIR
+  print "state=onbatt\ndeadline=$(date +%s)" > state
+  unset UPS_STARTED
+}
+await_line() {
+  for i in {1..180}; do
+    if grep -qF -- "$1" "$2" 2>/dev/null; then return; fi
+    sleep .1
+  done
+  print -u2 "FAIL $PWD: missing $1 in $2"
+  exit 1
+}
+await_read() {
+  for i in {1..180}; do [[ -e reading ]] && return; sleep .1; done
+  print -u2 "FAIL $PWD: no pending query"; exit 1
+}
+cancel_during_read() {
+  await_read
+  $event online
+  rm hold
+}
+deadline_on_mains() {
+  print OL > reply
+  $event deadline
+  await_line 'DEADLINE reached but mains is back' events.log
+}
+start_case delayed
+deadline_on_mains
+touch hold
+print OB > reply
+
+start_case missed
+deadline_on_mains
+print OB > reply
+
+start_case recovered
+deadline_on_mains
+
+start_case gap
+deadline_on_mains
+rm reply
+
+start_case initial
+touch hold
+timeout 2 $event deadline
+cancel_during_read
+await_line 'Ignoring expired timer' events.log
+[[ ! -e requests ]] && grep -qx state=online state || exit 1
+$event deadline
+[[ ! -e requests ]] || exit 1
+print "PASS  ONLINE during the first query cancels the request and stale callbacks."
+
+start_case replacement
+touch hold
+timeout 2 $event deadline
+await_read
+$event online
+$event onbatt
+rm hold
+await_line 'Ignoring expired timer' events.log
+[[ ! -e requests ]] && grep -qx state=onbatt state || exit 1
+$event online
+print "PASS  The expired timer cannot shut down a later outage."
+
+start_case offline
+$event deadline
+await_line '-c fsd' requests
+await_line 'state=shutdown' state
+[[ $(<requests) == '-c fsd' ]] || exit 1
+$event deadline
+[[ $(<requests) == '-c fsd' ]] || exit 1
+print "PASS  No contact at an active deadline requests shutdown exactly once."
+
+start_case brief
+export UPS_STARTED=$PWD/log/started
+mkdir log; touch $UPS_STARTED
+print "shutdown=$PWD/log-only" > log/loaded
+print OB > reply
+$event onbatt
+cp state original
+$event commbad
+await_line "CONTACT BACK, still on battery" events.log
+$event commok
+cmp original state
+[[ ! -e requests ]] || exit 1
+$event commbad
+$event shutdown
+$event commok
+grep -qx state=shutdown state
+$event online
+print "PASS  Brief contact loss preserves the countdown. A committed shutdown stays committed."
+
+unset UPS_STARTED
+export UPS_STATE_DIR=$work/delayed
+cd $UPS_STATE_DIR
+cancel_during_read
+await_line 'state=online' $work/recovered/state
+await_line '-c fsd' $work/missed/requests
+await_line 'Ignoring expired timer' events.log
+await_line 'No clear status' $work/gap/events.log
+grep -qx state=online state
+[[ ! -e requests && ! -e $work/recovered/requests && ! -e $work/gap/requests ]] || exit 1
+print "PASS  Delayed recheck respects cancellation and distinguishes a confirmed outage from missing data."

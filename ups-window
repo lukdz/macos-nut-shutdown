@@ -8,7 +8,7 @@ typeset -i deadline=0 pid=0 reminded=999999 left=0 unknown_since=0 unknown_shown
 state= shown=
 cmd=$(mktemp -t ups-window) || exit 1
 trap 'exit 0' TERM INT
-trap close EXIT
+trap 'close; rm -f -- "$cmd"' EXIT
 # test: a simulated outage. off: the running service itself reported the log-only command. on: anything else.
 mode() {
   if [[ -n ${UPS_TEST:-} ]]; then print test
@@ -97,21 +97,22 @@ while true; do
       shutdown)
         if [[ $(mode) == off ]]; then
           show bolt.slash.fill red "Power is still out" "$(still_out_text)" --button1text Hide
-        else show power red "Shutting down now" "$(by_mode "" "This Mac would shut down now." "Mains power was out at the last check.<br>$save_now")" --button1text Hide; fi ;;
+        else show power red "Shutting down now" "$(by_mode "" "This Mac would shut down now." "The UPS monitor requested shutdown.<br>$save_now")" --button1text Hide; fi ;;
     esac
   elif [[ $new == unknown ]]; then
     if (( ! unknown_shown && EPOCHSECONDS - unknown_since >= ${UPS_UNKNOWN_DELAY:-60} )); then
       unknown_shown=1
       show questionmark.circle.fill orange "UPS status unknown" "$(by_mode \
-        "Mains power was on at the last check.<br><br>This Mac can't reach the UPS monitor, so it may miss a power cut." \
+        "This Mac can't reach the UPS monitor, so it may miss a power cut." \
         "The simulated UPS isn't responding." \
-        "This Mac can't reach the UPS monitor, so it won't react to a power cut.<br><br>Mains power was on at the last check.")" --button1text OK
+        "This Mac can't reach the UPS monitor. It may miss a power cut or shut down if the UPS was in a critical state.")" --button1text OK
     fi
   elif [[ $new == onbatt ]]; then
     left=$(( deadline - EPOCHSECONDS ))
-    for mark in 120 60; do
+    for mark in 60 120; do
       if (( left <= mark && left > 0 && reminded > mark )); then
         reminded=$mark; countdown; afplay /System/Library/Sounds/Sosumi.aiff &
+        break
       fi
     done
     (( pid )) && kill -0 $pid 2>/dev/null && print -r -- "message: $(countdown_text)" >> $cmd

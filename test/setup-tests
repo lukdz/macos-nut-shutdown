@@ -162,7 +162,9 @@ t_full() {
   expect "sleep off" [ "$(<$top/sleep)" = 0 ]; expect "password only in its file" [ "$(grep -rl local-test $base | wc -l | tr -d ' ')" = 1 ]
   run install "$UPS_NAME"; expect "refuses a second install" says "already exists"
   run test-log; expect "test passes" says "PASSED"
+  cp $base/log/loaded $top/before-timer
   run countdown 240; expect "countdown changes" says "now 240 seconds"
+  expect "countdown keeps the same monitor" cmp -s $top/before-timer $base/log/loaded
   for invalid in 0 4 05 5.0 1801; do
     run countdown $invalid; expect "refuses timer $invalid" says "5 to 1800"
   done
@@ -180,14 +182,16 @@ t_full() {
   expect "no shutdown command executed" [ ! -e $top/pretended ]
   run test-shutdown; expect "no ambiguous test command" says "unknown command"
   run log-only; expect "back to log-only" says "LOG-ONLY. This Mac"
+  print 25 > $top/sleep
   print hello > $base/unrelated; run uninstall; expect "unrelated file is reported" says "did not create"; expect "unrelated file is kept" [ -e $base/unrelated ]
+  expect "preserves user sleep changes" test "$(<$top/sleep)" = 25
 }
 t_update() {
   name=update; new update $me; install; local w=$base/ups-window e=$base/ups-event
   run update; expect "nothing to do" says "already up to date"
   run update undo; expect "nothing to undo" says "no earlier version"
   sed 's/save your work/old text/' $w > $top/oldw; cat $top/oldw > $w; sed 's/ON MAINS/OLD TEXT/' $e > $top/olde; cat $top/olde > $e
-  cp $base/etc/client.conf $top/client; sed 's/^UPS=.*/UPS=sim@127.0.0.1:1/' $top/client > $base/etc/client.conf; run update; cat $top/client > $base/etc/client.conf; expect "refuses without a UPS on mains" says "must answer and be on mains"
+  cp $base/etc/client.conf $top/client; sed 's/^UPS=.*/UPS=sim@127.0.0.1:1/' $top/client > $base/etc/client.conf; run update; cat $top/client > $base/etc/client.conf; expect "refuses without a UPS on mains" says "endpoints do not match"
   expect "refusal keeps the window" cmp -s $w $top/oldw; expect "refusal keeps the event script" cmp -s $e $top/olde
   print "SHUT DOWN" | $setup arm > $top/out 2>&1; expect "armed for the test" says "ARMED. Undo"
   cp $base/log/loaded $top/loaded; cp $base/etc/upsmon.conf $top/conf; : > $top/launchctl.log
@@ -210,7 +214,7 @@ t_alarm() { # an installation from before the alarm setting
   older() { run log-only; $top/stubs/launchctl bootout system/local.ups-client; gone; sed '/^ALARMCRITICAL/d' $top/new > $c; $top/stubs/launchctl bootstrap system $top/Library/LaunchDaemons/local.ups-client.plist; sleep 3; print "SHUT DOWN" | $setup arm > $top/out 2>&1; cp $c $top/older; cp $base/log/loaded $top/loaded }
   older; expect "older installation is armed" says "ARMED. Undo"; expect "older installation lacks it" [ "$(grep -c ALARMCRITICAL $c)" = 0 ]
   cp $base/etc/client.conf $top/client; sed 's/^UPS=.*/UPS=sim@127.0.0.1:1/' $top/client > $base/etc/client.conf; run update; cat $top/client > $base/etc/client.conf
-  expect "refuses without a UPS on mains" says "must answer and be on mains"; expect "refusal keeps the settings" cmp -s $c $top/older
+  expect "refuses without a UPS on mains" says "endpoints do not match"; expect "refusal keeps the settings" cmp -s $c $top/older
   print "bootstrap system" > $top/fault/launchctl-once; run update
   expect "a failed start is undone" says "The earlier settings are back"; expect "earlier settings restored" cmp -s $c $top/older
   run status; expect "still armed after undoing" says "Mode:      ARMED"; cp $base/log/loaded $top/loaded
@@ -233,6 +237,107 @@ t_uninstall() { name=uninstall; new uninstall $me; install
   run uninstall; expect "removes" says "Removed."; expect "leaves nothing" clean }
 t_laptop() { name=laptop; new laptop $me; print '"BatteryInstalled" = Yes' > $top/fault/laptop; install; expect "installs" says "Installed in LOG-ONLY"; expect "sleep unchanged" [ "$(<$top/sleep)" = 10 ]
   print "SHUT DOWN" | $setup arm > $top/out 2>&1; expect "refuses to arm" says "this is a laptop"; run uninstall; expect "leaves nothing" clean }
+t_replacement() {
+  name=replacement; new replacement $me; install
+  local upsc=$base/nut/bin/upsc f
+  cp $base/log/loaded $top/loaded; cp $base/etc/upsmon.conf $top/conf
+  mv $upsc $top/real-upsc
+  cat > $upsc <<'STUB'
+#!/bin/sh
+cd "$UPS_STAGE" || exit 1
+case "$4" in
+  ups.status) cat reading ;;
+  ups.alarm) [ ! -e change ] || echo OB > reading; cat alarm ;;
+  *) exit 1 ;;
+esac
+STUB
+  chmod 755 $upsc
+  print '# earlier version' >> $base/ups-event
+  print 'Replace battery!' > $top/alarm
+  for f in "OL RB OB" "OL RB LB" "OL RB FSD" "OL RB CAL" "OL RB BYPASS" "OL RB OFF" "OL RB OVER" "OL RB UNKNOWN" "OL ALARM"; do
+    print "$f" > $top/reading
+    run update; expect "refuses $f" says "unsafe UPS status"
+  done
+  rm $top/reading
+  run update; expect "refuses without contact" says "must answer"
+  print "ALARM OL RB" > $top/reading
+  print "Replace battery! Overload" > $top/alarm
+  run update; expect "refuses another alarm alongside RB" says "unsafe UPS status"
+  rm $top/alarm
+  run update; expect "refuses unreadable alarm" says "unsafe UPS status"
+  print 'Replace battery!' > $top/alarm
+  touch $top/change
+  run update; expect "refuses power change during alarm lookup" says "unsafe UPS status"
+  rm $top/change
+  print "ALARM OL RB" > $top/reading
+  print '# changed' >> $base/etc/upsmon.conf
+  run update; expect "refuses unverified log-only mode" says "unsafe UPS status"
+  cp $top/conf $base/etc/upsmon.conf
+  expect "refusals preserve scripts" grep -q 'earlier version' $base/ups-event
+  run update; expect "warns about the battery" says "WARNING: Replace battery"
+  expect "updates in log-only mode" says "The scripts were updated"
+  expect "keeps service running" cmp -s $top/loaded $base/log/loaded
+  expect "keeps configuration" cmp -s $top/conf $base/etc/upsmon.conf
+  print "OL RB" > $top/reading
+  run update undo; expect "undo accepts RB without ALARM" says "The scripts were restored"
+  print OL > $top/reading
+  print "SHUT DOWN" | $setup arm > $top/out 2>&1; expect "armed in staging" says "ARMED. Undo"
+  print "ALARM OL RB" > $top/reading
+  run update; expect "refuses the same warning when armed" says "unsafe UPS status"
+  expect "armed refusal preserves scripts" grep -q 'earlier version' $base/ups-event
+  run log-only; expect "can still disarm" says "LOG-ONLY. This Mac"
+  run uninstall; expect "leaves nothing" clean
+}
+t_safety() {
+  name=safety; new safety $me; install
+  local daemon=$top/Library/LaunchDaemons/local.ups-client.plist c=$base/etc/upsmon.conf
+  local upsc=$base/nut/bin/upsc f
+  cp $base/log/loaded $top/loaded; cp $base/etc/upssched.conf $top/timer
+  mv $upsc $top/real-upsc
+  print '#!/bin/sh\ncat "${UPS_STAGE}/reading"' > $upsc; chmod 755 $upsc
+  print '# earlier version' >> $base/ups-event
+  for f in "OL CAL" "OL BYPASS" "OL LB" "OL FSD" "OL OB" "OL RB" "OB"; do
+    print "$f" > $top/reading
+    run arm </dev/null; expect "arm refuses $f" says "unsafe UPS status"
+    run countdown 10; expect "countdown refuses $f" says "unsafe UPS status"
+    if [[ $f != "OL RB" ]]; then run update; expect "update refuses $f" says "unsafe UPS status"; fi
+    run test-log; expect "test-log refuses $f" says "unsafe UPS status"
+  done
+  expect "no partial timer" test ! -e $base/etc/upssched.conf.new
+  expect "timer unchanged" cmp -s $top/timer $base/etc/upssched.conf
+  expect "monitor unchanged" cmp -s $top/loaded $base/log/loaded
+  expect "event unchanged" grep -q 'earlier version' $base/ups-event
+  mv $top/real-upsc $upsc
+  mkdir $base/etc/upssched.conf.new
+  run countdown 10; expect "reports failed staging" says "could not write"
+  rmdir $base/etc/upssched.conf.new
+  expect "failed write preserves timer" cmp -s $top/timer $base/etc/upssched.conf
+  expect "failed write preserves monitor" cmp -s $top/loaded $base/log/loaded
+  print "SHUT DOWN" | $setup arm > $top/out 2>&1; expect "armed" says "ARMED. Undo"
+  cp $c $top/armed
+  mkdir $base/etc/upsmon.conf.new
+  run log-only; expect "failed write stops startup" says "stays stopped across restarts"
+  expect "armed file unchanged on write failure" cmp -s $top/armed $c
+  expect "armed file has no startup job" test ! -e $daemon
+  expect "monitor stopped after write failure" gone
+  rmdir $base/etc/upsmon.conf.new
+  run log-only; expect "retry after write failure" says "LOG-ONLY. This Mac"
+  print "SHUT DOWN" | $setup arm > $top/out 2>&1; expect "rearmed after write failure" says "ARMED. Undo"
+  sed -i '' 's/^RUN_AS_USER .*/RUN_AS_USER unexpected/' $c
+  run log-only; expect "reports durable stop" says "stays stopped across restarts"
+  expect "no daemon to load at boot" test ! -e $daemon
+  expect "no live worker" gone
+  cp $top/armed $c
+  run log-only; expect "retry restores log-only" says "LOG-ONLY. This Mac"
+  expect "restored startup" test -f $daemon
+  print "SHUT DOWN" | $setup arm > $top/out 2>&1; expect "armed again" says "ARMED. Undo"
+  print /bin/zsh > $top/ds/Users/$me/UserShell
+  run log-only; expect "metadata mismatch disables startup" says "startup disabled"
+  expect "no startup after mismatch" test ! -e $daemon
+  expect "stopped after mismatch" gone
+  print /usr/bin/false > $top/ds/Users/$me/UserShell
+  run uninstall; expect "can uninstall when paused" clean
+}
 t_config() {
   name=config; new config $me; install; local c=$base/etc/upsmon.conf; cp -p $c $top/good; local try
   for try in "s|^SHUTDOWNCMD.*|SHUTDOWNCMD \"/usr/bin/true\"|" "/^SHUTDOWNCMD/d" "s|^\(SHUTDOWNCMD.*\)|\1 # x|" "s|^RUN_AS_USER.*|RUN_AS_USER root|"; do
@@ -267,7 +372,9 @@ t_identity() {
   run uninstall; expect "repeating it finishes" says "Removed."; expect "leaves nothing" clean
 }
 t_refusals() {
-  refuses user-lookup-error dscl "-read /Users" "could not be looked up" & refuses group-lookup-error dscl "-read /Groups" "could not be looked up" & refuses launchd-error launchctl "print" "could not be asked" & wait
+  refuses user-lookup-error dscl "-read /Users" "could not be looked up" || return 1
+  refuses group-lookup-error dscl "-read /Groups" "could not be looked up" || return 1
+  refuses launchd-error launchctl "print" "could not be asked" || return 1
   name=foreign-account; new foreign-account; mkdir $top/ds/Users/_upsclient; print Other > $top/ds/Users/_upsclient/RealName; install; expect "stops" says "already exists"; expect "keeps it" [ "$(<$top/ds/Users/_upsclient/RealName)" = Other ]
   name=foreign-plist; new foreign-plist; print mine > $top/Library/LaunchDaemons/local.ups-client.plist; install; expect "stops" says "already exists"; expect "keeps it" [ "$(<$top/Library/LaunchDaemons/local.ups-client.plist)" = mine ]
   name=foreign-label; new foreign-label; mkdir $top/launchd; print 1 > $top/launchd/local.ups-client; install; expect "stops" says "already loaded"; expect "changes nothing" untouched
@@ -286,9 +393,26 @@ t_late() {
   expect "undo removes the daemon" [ ! -e "$top/Library/LaunchDaemons/local.ups-client.plist" ]
   expect "undo removes installation" [ ! -e $base ]
 }
-t_undo_a() { undoes users-list-fails dscl "-list /Users" & undoes groups-list-fails dscl "-list /Groups" & undoes users-list-partial partial /Users & undoes groups-list-partial partial /Groups & undoes id-check-fails pgrep x & wait }
-t_undo_b() { undoes group-create dscl "-create /Groups/_upsclient$" & undoes user-create dscl "-create /Users/_upsclient$" & undoes group-label dscl "-create /Groups/_upsclient RealName" & undoes user-label dscl "-create /Users/_upsclient RealName" & undoes user-id dscl "-create /Users/_upsclient UniqueID" & wait }
-t_undo_c() { undoes chown-fails chown x & undoes sleep-fails pmset x & undoes service-fails launchctl "bootstrap system" & undoes window-fails launchctl "bootstrap gui" $me & wait
+t_undo_a() {
+  undoes users-list-fails dscl "-list /Users" || return 1
+  undoes groups-list-fails dscl "-list /Groups" || return 1
+  undoes users-list-partial partial /Users || return 1
+  undoes groups-list-partial partial /Groups || return 1
+  undoes id-check-fails pgrep x || return 1
+}
+t_undo_b() {
+  undoes group-create dscl "-create /Groups/_upsclient$" || return 1
+  undoes user-create dscl "-create /Users/_upsclient$" || return 1
+  undoes group-label dscl "-create /Groups/_upsclient RealName" || return 1
+  undoes user-label dscl "-create /Users/_upsclient RealName" || return 1
+  undoes user-id dscl "-create /Users/_upsclient UniqueID" || return 1
+}
+t_undo_c() {
+  undoes chown-fails chown x || return 1
+  undoes sleep-fails pmset x || return 1
+  undoes service-fails launchctl "bootstrap system" || return 1
+  undoes window-fails launchctl "bootstrap gui" $me || return 1
+
   name=undo-fails; new undo-fails; print -r -- "-create /Users/_upsclient UniqueID|-delete /Users" > $top/fault/dscl; install; expect "a failed undo is reported" says "still there"; expect "no false claim" silent "Undone."; expect "identity kept" [ -s $base/etc/account ] }
 t_ids() { name=ids; new ids $me; mkdir $top/ds/Users/a $top/ds/Groups/b; print 450 > $top/ds/Users/a/UniqueID; print 451 > $top/ds/Groups/b/PrimaryGroupID; install; expect "skips used IDs" says "(ID 452)"; run uninstall; expect "removes" says "Removed." }
 t_window() {
@@ -300,10 +424,25 @@ t_window() {
   print 'x[$(touch '$top'/pwned)]' > $top/state/charge; print "state=onbatt\ndeadline=$(( $(date +%s) + 90 ))" > $top/state/state; sleep 2.5; expect "a valid one is shown" says shown; expect "bad battery level runs nothing" [ ! -e $top/pwned ]; kill $w
 }
 
+available=(${(ok)functions[(I)t_*]})
+tests=("$@"); (( $#tests )) || tests=($available)
+for t in $tests; do
+  (( ${available[(Ie)$t]} )) || { print -u2 "Unknown test: $t"; exit 1 }
+done
+unique=(${(u)tests})
+(( $#tests == $#unique )) || { print -u2 "Duplicate test"; exit 1 }
 UPS_TEST_DIR=$work/sim UPS_TEST_PORT=13599 $here/rehearse start 300 || exit 1
 /usr/bin/pkill -F $work/sim/upsmon.pid || exit 1
-tests=(${(ok)functions[(I)t_*]}); [[ $# -gt 0 ]] && tests=($@)
-for t in $tests; do ( $t > $work/$t.result 2>&1 ) & done; wait
+for t in $tests; do
+  ( $t > $work/$t.result 2>&1 ) &
+  jobs_to_wait+=($!)
+done
+for t in $tests; do
+  if ! wait $jobs_to_wait[1] || ! grep -q '^ok ' $work/$t.result; then
+    print "FAIL  $t did not complete successfully" >> $work/$t.result
+  fi
+  shift jobs_to_wait
+done
 UPS_TEST_DIR=$work/sim UPS_TEST_PORT=13599 $here/rehearse stop > /dev/null 2>&1
 for t in $tests; do cat $work/$t.result; done
 for d in $work/*/launchd; do mv $d $d.done; done; /usr/bin/pkill -f "^$work/"; sleep 1.5

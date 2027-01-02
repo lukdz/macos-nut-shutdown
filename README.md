@@ -20,7 +20,7 @@ These are illustrations with the real texts and example readings. The actual win
 
 ## Try a simulated outage
 
-On an Apple silicon Mac with Homebrew, run these commands as your normal user.
+On an Apple silicon Mac with Homebrew, run these commands as your normal user. The client needs macOS with `/usr/bin/timeout` and a version of `/usr/bin/lockf` that accepts a file descriptor. The preflight check tests both.
 
 ```sh
 git clone https://github.com/lukdz/macos-nut-shutdown.git
@@ -69,7 +69,9 @@ You need an existing NUT server with a dedicated `upsmon secondary` account. Use
 
 **Unsaved work can be lost.** Only arm an awake desktop after verifying the connection, restart behavior and available battery runtime under load. Allow time for polling, the countdown, NUT's five-second final delay and macOS shutdown. The example countdown is not a runtime recommendation. Laptops stay log-only.
 
-On stable mains, use `sudo ./setup countdown 90` to change the timer if needed (5–1800 seconds). Then run each command separately.
+On stable mains, use `sudo ./setup countdown 90` to set the timer for the next outage (5–1800 seconds). Monitoring continues during the change. Wait until calibration, bypass and UPS alarms have cleared. The preflight check, arming, countdown changes and log-only test all require healthy mains power. Only [updates in verified log-only mode](docs/maintenance.md#update-or-remove) can proceed with a replace-battery warning.
+
+Run each command separately.
 
 ```sh
 sudo ./setup arm
@@ -84,7 +86,12 @@ Check the displayed server and timer before typing `SHUT DOWN`. Confirm that sta
 | Mains returns before commitment | The timer is cancelled. The deadline handler also checks for mains before acting. |
 | No online reading at the deadline | The monitor commits to shutdown, even if the server is unreachable. Recovery during the final delay cannot cancel it. |
 | Low battery, forced shutdown or lost contact while on battery | NUT can shut down early. Do not rely on the whole countdown. |
-| Lost contact while last on mains | A notice appears after a minute. The Mac stays on, also if the UPS had an alarm such as "Replace battery!". The Mac cannot react to a power cut until contact returns. Check the server and network. |
+| Lost contact on normal mains power | A notice appears after a minute. The Mac stays on, including with a replace-battery alarm alone. It can miss a power cut until contact returns. |
+| Lost contact during calibration (`CAL`), bypass (`BYPASS`) or output off (`OFF`) | NUT can shut down the Mac even if the last reading also showed mains (`OL`). A sustained `OFF` can trigger shutdown even with contact. |
+
+**Before a planned UPS test**, switch to log-only and verify it. A calibration that reports battery power (`OB CAL`) starts the ordinary countdown. If the UPS enters calibration or bypass after arming, NUT’s own critical-state rules still apply.
+
+If disarming fails, check [recovery instructions](docs/maintenance.md#recover-after-a-failed-disarm) before relying on the Mac.
 
 The monitor runs independently of the logged-in user. A restart during an outage can start a fresh countdown. Avoid restarting or reconfiguring it on battery.
 

@@ -7,6 +7,15 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 : "${UPS_CLIENT_DIR:?}" "${UPS_STATE_DIR:?}"
 . "$UPS_CLIENT_DIR/client.conf" # UPS, NUT_PREFIX
 state="$UPS_STATE_DIR/state"
+umask 022
+
+# Serialize state transitions, including the final check and request. Never
+# keep the lock across a network query, sleep or background follower.
+lock_state() {
+  exec 9>>"$UPS_STATE_DIR/events.lock"
+  lockf 9 || { log "ERROR cannot lock outage state"; exit 1; }
+}
+unlock_state() { exec 9>&-; }
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$UPS_STATE_DIR/events.log"; }
 # The running service itself reports the harmless command. Anything unclear counts as armed.
@@ -20,37 +29,62 @@ same_outage() {
   started=$(stat -f %m "$UPS_STARTED") && saved=$(stat -f %m "$state") || return 1
   [ $((started - saved)) -le 60 ] && [ $(($(date +%s) - started)) -le 60 ]
 }
-read_var() { "$NUT_PREFIX/bin/upsc" -W 4 "$UPS" "$1" 2>/dev/null; }
+read_var() {
+  timeout -k 1 6 "$NUT_PREFIX/bin/upsc" -W 4 "$UPS" "$1" 2>/dev/null
+}
+read_status() {
+  unlock_state
+  status=$(read_var ups.status) || status=
+  lock_state
+}
 field() { # state from before the last service start does not count
+  [ -f "$state" ] || return 1
   [ -n "${UPS_STARTED:-}" ] && [ "$state" -ot "$UPS_STARTED" ] && { same_outage || return; }
   sed -n "s/^$1=//p" "$state" 2>/dev/null
 }
-save() { # state deadline
-  printf 'state=%s\ndeadline=%s\n' "$1" "$2" > "$state.$$" && chmod 644 "$state.$$" && mv "$state.$$" "$state"
+save() { # state deadline [committed]
+  printf 'state=%s\ndeadline=%s\ncommitted=%s\n' "$1" "$2" "${3:-0}" > "$state.$$" && chmod 644 "$state.$$" && mv "$state.$$" "$state"
 }
 on_battery() { case " $1 " in *" OB "*) return 0 ;; esac; return 1; }
 on_mains() { case " $1 " in *" OL "*) return 0 ;; esac; return 1; }
+resume_battery() {
+  if log_only && { [ "$(field committed)" = 1 ] || [ "$deadline" -le "$(date +%s)" ]; }; then
+    save shutdown "$deadline"
+  else
+    save onbatt "$deadline"
+  fi
+}
 follow_outage() { # keep the battery level current until this outage ends or another call takes over
   echo "$$" > "$UPS_STATE_DIR/follower"
   set -m # its own process group, so launchd does not end it when upsmon exits in log-only mode
   (
+    unlock_state
     while [ "$(cat "$UPS_STATE_DIR/follower" 2>/dev/null)" = "$$" ] && [ "$(field deadline)" = "$deadline" ]; do
       now=$(field state)
       [ "$now" = online ] && break
-      read_var battery.charge > "$UPS_STATE_DIR/charge.new" && mv "$UPS_STATE_DIR/charge.new" "$UPS_STATE_DIR/charge"
+      if read_var battery.charge > "$UPS_STATE_DIR/charge.$$"; then
+        mv "$UPS_STATE_DIR/charge.$$" "$UPS_STATE_DIR/charge"
+      else
+        rm -f "$UPS_STATE_DIR/charge.$$"
+      fi
       if [ "$now" != onbatt ] && log_only; then
         # A restarted upsmon does not report power or contact that came back while it was away.
-        status=$(read_var ups.status)
-        [ "$(field state)" = "$now" ] || continue
+        status=$(read_var ups.status) || status=
+        lock_state
+        if [ "$(field state)" != "$now" ] || [ "$(field deadline)" != "$deadline" ]; then
+          unlock_state
+          continue
+        fi
         if on_mains "$status"; then
           save online 0
           log "ON MAINS"
         elif [ "$now" = lost ] && on_battery "$status"; then
-          save shutdown "$deadline"
+          resume_battery
           log "CONTACT BACK, still on battery"
         else
           touch "$state" # still current, also after a restart
         fi
+        unlock_state
       fi
       sleep 5
     done
@@ -61,22 +95,32 @@ shut_down() {
   if log_only; then
     # Do not ask upsmon: it would exit, restart and begin a new countdown in the same outage.
     log "LOG-ONLY: this Mac would shut down here: $1"
-    [ "$(field state)" = onbatt ] && save shutdown "$(field deadline)"
+    save shutdown "$deadline"
     return
   fi
   log "SHUTDOWN requested: $1"
-  save shutdown "$(date +%s)"
-  "$NUT_PREFIX/sbin/upsmon" -c fsd >/dev/null 2>&1 || log "ERROR upsmon did not accept the request"
+  if "$NUT_PREFIX/sbin/upsmon" -c fsd >/dev/null 2>&1; then
+    save shutdown "$(date +%s)"
+  else
+    log "ERROR upsmon did not accept the request"
+    return 1
+  fi
 }
 
+active_timer() {
+  case "$deadline" in ''|0*|*[!0-9]*) return 1 ;; esac
+  [ "${#deadline}" -le 10 ] || return 1
+  case "$(field state)" in onbatt|lost) [ "$(field deadline)" = "$deadline" ] && [ "$(field committed)" != 1 ] ;; *) return 1 ;; esac
+}
+
+lock_state
 case "$1" in
   onbatt)
     previous=$(field state)
     case "$previous" in shutdown | lost | lowbatt)
-      if log_only; then # the Mac would be off by now, so no new countdown
+      if log_only; then # resume this outage without restarting its clock
         deadline=$(field deadline)
-        [ "$previous" = lowbatt ] || previous=shutdown
-        save "$previous" "$deadline"
+        if [ "$previous" = lost ]; then resume_battery; else save "$previous" "$deadline"; fi
         log "STILL ON BATTERY"
         follow_outage
         exit 0
@@ -90,11 +134,17 @@ case "$1" in
     follow_outage
     ;;
   online)
-    save online 0
-    log "ON MAINS, shutdown cancelled"
+    if [ "$(field state)" = shutdown ] && ! log_only; then
+      log "ON MAINS after shutdown commitment"
+    else
+      save online 0
+      log "ON MAINS, shutdown cancelled"
+    fi
     ;;
   lowbatt)
-    if on_mains "$(read_var ups.status)"; then
+    before=$(field deadline)
+    read_status
+    if on_mains "$status" || { [ "$(field deadline)" != "$before" ] && [ "$(field state)" = online ]; }; then
       log "LOW BATTERY on mains, no shutdown"
     elif log_only && [ "$(field state)" = lowbatt ]; then
       save lowbatt "$(field deadline)"
@@ -108,55 +158,76 @@ case "$1" in
   commbad)
     case "$(field state)" in
       shutdown | lowbatt)
-        if log_only; then save lost "$(field deadline)"; fi # a real shutdown is already under way
+        if log_only; then save lost "$(field deadline)" 1; fi # a real shutdown is already under way
         log "CONTACT LOST on battery"
         ;;
       onbatt | lost)
-        save lost "$(field deadline)"
+        save lost "$(field deadline)" "$(field committed)"
         log "CONTACT LOST on battery, upsmon shuts down after DEADTIME"
         ;;
       *)
         save unknown 0
-        log "CONTACT LOST on mains, no shutdown"
+        log "CONTACT LOST, no active countdown; NUT decides whether the UPS is critical"
         ;;
     esac
     ;;
   commok)
     log "CONTACT BACK"
-    status=$(read_var ups.status)
+    before=$(field deadline)
+    read_status
+    [ "$(field deadline)" = "$before" ] || exit 0
     if on_battery "$status"; then
       if [ "$(field state)" = lost ]; then
         deadline=$(field deadline)
-        if log_only && [ "$deadline" -le "$(date +%s)" ]; then save shutdown "$deadline"; else save onbatt "$deadline"; fi
+        resume_battery
         follow_outage
       fi
-    elif on_mains "$status"; then
+    elif on_mains "$status" && { [ "$(field state)" != shutdown ] || log_only; }; then
       save online 0
     fi
     ;;
   deadline)
-    # Mains may have returned between two upsmon polls or while the Mac slept.
-    status=$(read_var ups.status)
-    if ! on_mains "$status"; then
-      shut_down "deadline reached, status '${status:-no contact}'"
-      exit 0
-    fi
-    log "DEADLINE reached but mains is back, not shutting down"
-    old=$(field deadline)
-    # If mains failed again before upsmon noticed, no new timer would start.
+    # ONLINE can cancel the timer while either query is in flight. A new
+    # outage owns its own timer, even if an old callback is still running.
+    deadline=$(field deadline)
+    active_timer || exit 0
+    # upssched waits for this script before acknowledging CANCEL-TIMER.
+    # Return immediately so an ONLINE notification can reach us mid-query.
     (
-      sleep 12
-      if [ "$(field deadline)" = "$old" ]; then
-        status=$(read_var ups.status)
-        if on_mains "$status"; then save online 0; else shut_down "mains lost again after the deadline"; fi
+      unlock_state
+      # upssched starts its clock before ONBATT has saved the timestamp.
+      # A callback delivered late must not shorten a newer countdown.
+      remaining=$((deadline - $(date +%s)))
+      if [ "$remaining" -gt 0 ]; then sleep "$remaining"; fi
+      status=$(read_var ups.status) || status=
+      lock_state
+      active_timer || { log "Ignoring expired timer after state change"; exit 0; }
+      if ! on_mains "$status"; then
+        shut_down "deadline reached, status '${status:-no contact}'"
+        exit $?
       fi
+      log "DEADLINE reached but mains is back, not shutting down"
+      # If upsmon missed a short return to mains, it won't start a fresh timer.
+      # After observing mains require a positive battery reading to act.
+      unlock_state
+      while sleep 12; do
+        lock_state
+        active_timer || exit 0
+        read_status
+        active_timer || { log "Ignoring expired timer after state change"; exit 0; }
+        if on_mains "$status"; then save online 0; exit 0; fi
+        if on_battery "$status"; then shut_down "mains lost again after the deadline"; exit $?; fi
+        log "No clear status after mains returned, checking again"
+        unlock_state
+      done
     ) </dev/null >/dev/null 2>&1 &
     ;;
   shutdown)
     if log_only; then
       case "$(field state)" in
         onbatt) save shutdown "$(field deadline)" ;;
-        shutdown | lost | lowbatt) save "$(field state)" "$(field deadline)" ;; # still current after the restart
+        lost) save lost "$(field deadline)" 1 ;; # NUT committed before the timer expired
+        shutdown | lowbatt) save "$(field state)" "$(field deadline)" ;; # still current after the restart
       esac
     else
       save shutdown "$(date +%s)"

@@ -1,18 +1,37 @@
 #!/bin/zsh -f
 # Exercise automatic shutdown switched off, with real NUT, a simulated UPS and a stand-in for
 # launchd that restarts upsmon when it exits. A stand-in dialog records every window.
-#   test/log-only [timer lowbatt contact restart armed alarm alarmbattery nutdefault]   (all at once, under a minute)
+#   test/log-only [case ...]   (all by default)
 set -u
 (( EUID )) || { print "Refusing to run as root."; exit 1 }
 here=${0:A:h}; nut=/opt/homebrew/opt/nut
+available=(timer lowbatt contact restart armed alarm alarmbattery nutdefault calibration bypass)
 if [[ ${1:-} != --one ]]; then
-  cases=($@); (( $#cases )) || cases=(timer lowbatt contact restart armed alarm alarmbattery nutdefault)
-  tmp=$(mktemp -d /private/tmp/ups-log-only.XXXXXX); n=0
-  for c in $cases; do (( n += 1 )); $0 --one $c $tmp/$c $(( 13610 + n )) > $tmp/$c.out 2>&1 & done; wait
-  for c in $cases; do cat $tmp/$c.out; done
+  cases=("$@"); (( $#cases )) || cases=($available)
+  for c in $cases; do
+    (( ${available[(Ie)$c]} )) || { print -u2 "Unknown case: $c"; exit 1 }
+  done
+  unique=(${(u)cases})
+  (( $#cases == $#unique )) || { print -u2 "Duplicate case"; exit 1 }
+  tmp=$(mktemp -d /private/tmp/ups-log-only.XXXXXX) || exit 1
+  n=0; failed=0
+  for c in $cases; do
+    (( n += 1 ))
+    $0 --one $c $tmp/$c $(( 13610 + n )) > $tmp/$c.out 2>&1 &
+    jobs_to_wait+=($!)
+  done
+  for c in $cases; do
+    if ! wait $jobs_to_wait[1] || ! grep -q '^PASS' $tmp/$c.out || grep -qv '^PASS' $tmp/$c.out; then
+      print "FAIL  $c did not complete successfully" >> $tmp/$c.out
+      failed=1
+    fi
+    shift jobs_to_wait
+    cat $tmp/$c.out
+  done
   print "$(cat $tmp/*.out | grep -c '^PASS') passed, $(cat $tmp/*.out | grep -c '^FAIL') failed. Logs in $tmp"
-  ! grep -qv '^PASS' $tmp/*.out; exit
+  exit $failed
 fi
+(( $# == 4 && ${available[(Ie)$2]} )) || exit 1
 name=$2 run=$3; export UPS_TEST_DIR=$3 UPS_TEST_PORT=$4
 sim() { $here/rehearse "$@" }
 pass() { print "PASS  $name: $1" }
@@ -66,21 +85,27 @@ contact)
   sleep 20; count "UPS status unknown" 0; count "Power cut: UPS contact lost" 1
   sim set "OL CHRG" 80; sim start-server; shows "Power is back" 1 80 ;;
 restart) # contact lost and regained on mains, then a window left over from before a restart
-  sim kill-server; shows "UPS status unknown | Mains power was on at the last check"; sim start-server; shows "UPS contact is back | Mains power is on.$" ;;
+  sim kill-server; shows "UPS status unknown | This Mac can"; sim start-server; shows "UPS contact is back | Mains power is on.$" ;;
 alarm) # a worn battery is not a power cut
-  sim set "OL RB" 100 "Replace battery!"; sleep 8; sim kill-server; shows "UPS status unknown | Mains power was on at the last check"; sleep 20
+  sim set "OL RB" 100 "Replace battery!"; sleep 8; sim kill-server; shows "UPS status unknown | This Mac can"; sleep 20
   grep -q "active alarms: \[Replace battery" $run/upsmon.log && pass "NUT saw the alarm" || fail "NUT did not see the alarm"
   [[ ! -e $run/ran ]] && pass "lost contact on mains does not shut down" || fail "the shutdown command ran"
   sim start-server; shows "UPS contact is back" 1 80 ;;
 alarmbattery) # the alarm must not weaken the real protection
   sim set "OB DISCHRG RB" 80 "Replace battery!"; shows "Power cut: save"; sim kill-server; sleep 30
   [[ -s $run/ran ]] && pass "lost contact on battery still shuts down" || fail "the shutdown command did not run" ;;
+calibration|bypass)
+  flag=CAL; [[ $name == bypass ]] && flag=BYPASS
+  sim set "OL $flag" 90; sleep 9
+  [[ ! -e $run/ran ]] && pass "no shutdown on OL $flag alone" || fail "premature shutdown"
+  sim kill-server; sleep 17
+  [[ -s $run/ran ]] && pass "NUT treats lost contact during $flag as critical" || fail "expected NUT shutdown during $flag" ;;
 nutdefault) # without our setting NUT 2.8.3 and newer shuts down, so the alarm case tests something
   sim set "OL RB" 100 "Replace battery!"; sleep 8; sim kill-server; sleep 25
   grep -q "disabling the upsmon ALARMCRITICAL" $run/upsmon.log && pass "because of the alarm" || fail "the alarm was not the reason"
   [[ -s $run/ran ]] && pass "NUT alone would shut down" || fail "NUT alone did not shut down" ;;
 armed)
-  sim set "OB DISCHRG" 90; shows "Power cut: save your work | This Mac shuts down in \*\*0:0.\*\*<br>unless power returns."; shows "Shutting down now | Mains power was out at the last check.<br>\*\*Save your work now.\*\*$"
+  sim set "OB DISCHRG" 90; shows "Power cut: save your work | This Mac shuts down in \*\*0:0.\*\*<br>unless power returns."; shows "Shutting down now | The UPS monitor requested shutdown.<br>\*\*Save your work now.\*\*$"
   sleep 7; [[ -s $run/ran ]] && pass "the shutdown command ran" || fail "the shutdown command did not run"
   print "state=online\ndeadline=0" > $run/state/state; sleep 3; count "Power is back" 0
   print "state=lowbatt\ndeadline=1" > $run/state/state; shows "Shutting down now | The UPS battery is low.<br>\*\*Save your work now.\*\*$" ;;
