@@ -154,7 +154,7 @@ menu() {
         row("Monitor",worker)
         if (checkLocal) statusLine("exclamationmark.triangle.fill","Check local monitor",amber)
         print "---"
-        if (page) print "Status and history | sfimage=gauge.with.dots.needle.67percent href=" page
+        if (page) print "Open UPS dashboard | sfimage=gauge.with.dots.needle.67percent href=" page
     }' <<< "$data" || return 1
 
     # Embed the white-outlined 32 px PNG from favicon.svg for a single-file, offline icon.

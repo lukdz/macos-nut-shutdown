@@ -20,7 +20,8 @@ parent="580 1 root $base/nut/sbin/upsmon"
 child="597 580 _upsclient $base/nut/sbin/upsmon"
 table="$parent"$'\n'"$child"
 launchctl() { print 'pid = 580'; }
-typeset -A saved=(page http://ups.example.net/)
+dashboard=http://ups.example.net/
+typeset -A saved=(page "$dashboard")
 defaults() { [[ -n ${saved[$3]:-} ]] && print -r -- "$saved[$3]"; }
 ps() { print -r -- "$table"; }
 record() {
@@ -45,8 +46,8 @@ expect() {
     [[ $lines[-1] == "Project on GitHub | $match[1] alternate=true href=https://github.com/lukdz/macos-nut-shutdown" ]] ||
         { print -u2 'Expected the GitHub link as the Option alternate'; exit 1; }
     (( checks += 2 ))
-    if [[ ${saved[page]:-} == http://ups.example.net/ ]]; then
-        [[ $lines[-4] == --- && $lines[-3] == 'Status and history | sfimage=gauge.with.dots.needle.67percent href=http://ups.example.net/' ]] ||
+    if [[ -n $dashboard ]]; then
+        [[ $lines[-4] == --- && $lines[-3] == "Open UPS dashboard | sfimage=gauge.with.dots.needle.67percent href=$dashboard" ]] ||
             { print -u2 'Expected the dashboard and project under one separator'; exit 1; }
         [[ $(grep -c ' href=' <<< "$output") == 2 ]] || exit 1
     else
@@ -64,7 +65,7 @@ ups.load: 49
 input.voltage: 236.0'
 expect '^100% [|] sfimage=powerplug[.]fill$' 'On mains' '12m 00s' '49%' '236 V' '^Shutdown\\tLog only' 'Monitor\\tRunning' 'NUT data\\tReceived'
 expect '^:checkmark[.]circle[.]fill: +On mains .*symbolize=true' 'sfcolor=#[[:xdigit:]]{6},#[[:xdigit:]]{6}' \
-       '^Status and history .*sfimage=.* href='
+       '^Open UPS dashboard .*sfimage=.* href='
 menu | sed -n 's/^macOS NUT shutdown | image=\([^ ]*\) .*/\1/p' | base64 -D > "$base/acorn.png"
 [[ $(file -b "$base/acorn.png") == 'PNG image data, 32 x 32,'* ]] || { print -u2 'Invalid project icon'; exit 1; }
 (( ++checks ))
@@ -161,12 +162,16 @@ ups.status: OL'
 expect '^APC Back-UPS ES 700G [|] font='
 sample=${sample/Back-UPS/APC Back-UPS}
 expect '^APC Back-UPS ES 700G [|] font='
+dashboard=https://ups.example.net:9000/nut_webgui/
+saved=(page "$dashboard")
+expect '^Open UPS dashboard [|]'
+dashboard=""
 saved=(name 'Office UPS')
 expect '^Office UPS [|] font='
-[[ $(menu) != *history* ]] || { print -u2 'A page link without a page'; exit 1; }
+[[ $(menu) != *'Open UPS dashboard |'* ]] || { print -u2 'A page link without a page'; exit 1; }
 saved=(name 'x | bash=evil' page 'http://x/ bash=evil')
 expect '^APC Back-UPS ES 700G [|] font='
-[[ $(menu) != *history* ]] || { print -u2 'Accepted an unsafe page'; exit 1; }
+[[ $(menu) != *'Open UPS dashboard |'* ]] || { print -u2 'Accepted an unsafe page'; exit 1; }
 saved=()
 print 'UPS=$(evil)' > "$base/etc/client.conf"
 expect 'No UPS configured' '^UPS [|] font='

@@ -2,7 +2,7 @@
 
 [ups.10s.sh](../ups.10s.sh) is an optional [SwiftBar](https://github.com/swiftbar/SwiftBar) plugin. It shows the UPS charge in the menu bar and the readings, shutdown mode and monitor state in its menu. It only reads. The warning windows and the shutdown service work without it.
 
-![Menu bar item on mains, in a power cut, with a low UPS battery and without an answer, next to the open menu with Status and history above the macOS NUT shutdown logo and name](menu-bar.png)
+![Menu bar item on mains, in a power cut, with a low UPS battery and without an answer, next to the open menu with Open UPS dashboard above the macOS NUT shutdown logo and name](menu-bar.png)
 
 It needs the [installed client](../README.md#connect-a-real-ups) and macOS with `/usr/bin/timeout`. It asks the UPS server from the client's settings every ten seconds, without a password.
 
@@ -18,7 +18,7 @@ It needs the [installed client](../README.md#connect-a-real-ups) and macOS with 
 
 3. Open SwiftBar and select that `LocalPlugins` folder. SwiftBar runs every script in the folder and its subfolders, so keep other files out of it. Allow Local Network access when macOS asks.
 
-Two settings are optional. The menu shows the UPS model unless you set a name. Set a dashboard URL to show **Status and history** above the project name.
+Two settings are optional. The menu shows the UPS model unless you set a name. Set a dashboard URL to show **Open UPS dashboard** above the project name. The link can point to `nut_webgui`, `nut-ups-dashboard` or another HTTP or HTTPS dashboard.
 
 ```sh
 defaults write local.ups-menu name "Office UPS"
