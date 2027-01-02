@@ -19,7 +19,7 @@ The warning says what is true for this Mac. With automatic shutdown on, the coun
 
 An optional [menu bar item](docs/menu-bar.md) shows the battery level, runtime, shutdown mode and whether the UPS answers.
 
-<img src="docs/menu-bar.png" width="720" alt="Menu bar item on mains, in a power cut, with a low UPS battery and without an answer, next to the open menu">
+<img src="docs/menu-bar.png" width="720" alt="Menu bar item on mains, in a power cut, with a low UPS battery and without an answer, next to the open menu with Status and history above the macOS NUT shutdown logo and name">
 
 These are illustrations with the real texts and example readings. The actual windows use [swiftDialog](https://github.com/swiftDialog/swiftDialog) and the menu bar item uses [SwiftBar](https://github.com/swiftbar/SwiftBar).
 

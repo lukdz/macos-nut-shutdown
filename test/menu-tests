@@ -38,7 +38,21 @@ expect() {
         fi
         (( ++checks ))
     done
-    # Everything except the page link must stay unselectable, which needs rows without a text color.
+    # The static project name and its Option link must be adjacent and share the icon.
+    local -a lines=("${(@f)output}")
+    local project='^macOS NUT shutdown [|] (image=[A-Za-z0-9+/]+=* width=16 height=16)$'
+    [[ $lines[-2] =~ $project ]] || { print -u2 'Missing or invalid project label'; exit 1; }
+    [[ $lines[-1] == "Project on GitHub | $match[1] alternate=true href=https://github.com/lukdz/macos-nut-shutdown" ]] ||
+        { print -u2 'Expected the GitHub link as the Option alternate'; exit 1; }
+    (( checks += 2 ))
+    if [[ ${saved[page]:-} == http://ups.example.net/ ]]; then
+        [[ $lines[-4] == --- && $lines[-3] == 'Status and history | sfimage=gauge.with.dots.needle.67percent href=http://ups.example.net/' ]] ||
+            { print -u2 'Expected the dashboard and project under one separator'; exit 1; }
+        [[ $(grep -c ' href=' <<< "$output") == 2 ]] || exit 1
+    else
+        [[ $lines[-3] == --- && $(grep -c ' href=' <<< "$output") == 1 ]] || { print -u2 'Expected only the project footer'; exit 1; }
+    fi
+    (( ++checks ))
     if grep -Eq '(^|[ |])color=' <<< "$output"; then print -u2 'A row is selectable'; exit 1; fi
     if grep -Eq 'bash=|evil|param1=' <<< "$output"; then print -u2 'Untrusted text in menu'; exit 1; fi
 }
@@ -51,6 +65,9 @@ input.voltage: 236.0'
 expect '^100% [|] sfimage=powerplug[.]fill$' 'On mains' '12m 00s' '49%' '236 V' '^Shutdown\\tLog only' 'Monitor\\tRunning' 'NUT data\\tReceived'
 expect '^:checkmark[.]circle[.]fill: +On mains .*symbolize=true' 'sfcolor=#[[:xdigit:]]{6},#[[:xdigit:]]{6}' \
        '^Status and history .*sfimage=.* href='
+menu | sed -n 's/^macOS NUT shutdown | image=\([^ ]*\) .*/\1/p' | base64 -D > "$base/acorn.png"
+[[ $(file -b "$base/acorn.png") == 'PNG image data, 32 x 32,'* ]] || { print -u2 'Invalid project icon'; exit 1; }
+(( ++checks ))
 sample=${sample/OL/OL CHRG}
 expect '^100% [|] sfimage=bolt[.]fill$'
 sample=${sample/OL CHRG/OB DISCHRG}

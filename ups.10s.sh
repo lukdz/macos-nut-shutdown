@@ -69,8 +69,8 @@ menu() {
     monitor || :
     # SwiftBar parses menu actions after a pipe. Only show text from the UPS that has no special characters.
     awk -v reason="$reason" -v mode="$mode" -v worker="$worker" -v polled="$polled" -v name="$name" -v page="$page" '
-    # SwiftBar makes every row with a text color selectable. Only the page link may be, so
-    # the others get the grey of macOS. The heavier weight keeps them readable. Icons keep their colors.
+    # SwiftBar makes every row with a text color selectable. Keep only the footer links
+    # selectable and use a heavier weight for the grey readings. Icons keep their colors.
     BEGIN {
         info="font=.AppleSystemUIFontDemi size=13"
         green="#087443,#51E390"
@@ -153,8 +153,16 @@ menu() {
         row("Shutdown",mode)
         row("Monitor",worker)
         if (checkLocal) statusLine("exclamationmark.triangle.fill","Check local monitor",amber)
-        if (page) print "---\nStatus and history | sfimage=gauge.with.dots.needle.67percent href=" page
-    }' <<< "$data"
+        print "---"
+        if (page) print "Status and history | sfimage=gauge.with.dots.needle.67percent href=" page
+    }' <<< "$data" || return 1
+
+    # Embed the white-outlined 32 px PNG from favicon.svg for a single-file, offline icon.
+    local acorn='iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAMAAABEpIrGAAAAkFBMVEVHcEz5+vrg4eT////Fyc7////////+/v67v8X////////y8/Sssbj////6+vr6+vv////5+fn4+PkcKTz///85RFT/tTQnNERFUmMzPEdwXDkivWJZSjifeTdjbHmUtknLlTbsqzV7g45VXmuQnaHFXyT7oC3ygyUppGEzXUY0il35bBtZvFZsdYHCuEBivFTxcnDsAAAAE3RSTlMA+/0N/B+LZv0+A/P9LbumTtLK+R6llwAAAatJREFUOMt9k+mWojAQhcliDIuonQpJIDDsoE73vP/bTdBmBHT6/inOud8JVZUbz3uKkHXdao/Qflm3IqiuEZkr2TMWrIEdSAm778pQSIH8AITjeEXeG+Dk+yeQBmVZRo9rP9g7A+4y4pqNLTqsRwhRpIRRQigjxOVC0Wk1QYxa5SwpvqUoWg5BzlgKo7X+BwjxGR6fBMNGyKU7SYfs2X/hfCU2+kS7uUHs+BdfiHDeOOPirfj8D0YfnVub3mXt4zg6AwfEVV5WiVOudT7VqswVf67KB5l8/XK6CIzFZfr6SiT4y2tIfmfZqIoJKNSY/UnSBnZbwERQYFxAZLIqb1AcbIBrAXQ6gUJxTQxm65t2jaUc5ARI4GmpV3F5ABaHbmHaLQjbslnFhYB2Q6YU7vMroGm1nMEJNWV/62poJ6CFuuvTKFwSH61NhpvBwIuCAza3oTIckWWeZJ4MnaRT4qjsbn0l8TKTQYylLZPBNnXd2KGvco3P5CVzDum7rk/KVEdwJNtQu9RK424qNw2HD//16QWnM0TaWk3h6L9/vZ4fA6UQH7z/68DYxv4LSVkvOtuhQ/0AAAAASUVORK5CYII='
+    # SwiftBar replaces the preceding row while Option is held.
+    local icon="image=$acorn width=16 height=16"
+    print -r -- "macOS NUT shutdown | $icon"
+    print -r -- "Project on GitHub | $icon alternate=true href=https://github.com/lukdz/macos-nut-shutdown"
 }
 
 if [[ $ZSH_EVAL_CONTEXT == toplevel ]]; then menu; fi
